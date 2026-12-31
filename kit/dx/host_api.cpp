@@ -16,6 +16,8 @@
 extern "C" {
 
 HOST_DEFAULT void host_set_gamma_ramp(const uint16_t *) {}
+HOST_DEFAULT void host_cursor_image(const uint8_t *, int, int, int, int, int) {}
+HOST_DEFAULT void host_cursor_show(int) {}
 
 // Shutdown remains reachable even with RECOMP_NULL_HOST: only graphical and
 // audible callbacks are pinned to no-ops in that build.
@@ -84,6 +86,8 @@ HOST_DEFAULT uint32_t host_audio_voice_remaining_bytes(int32_t) {
 HOST_DEFAULT void host_audio_stop(int32_t) {}
 HOST_DEFAULT void host_audio_set_volume(int32_t, int32_t) {}
 HOST_DEFAULT void host_audio_set_pan(int32_t, int32_t) {}
+HOST_DEFAULT void host_audio_hold(int32_t, int32_t) {}
+HOST_DEFAULT void host_audio_release(int32_t) {}
 HOST_DEFAULT void host_audio_set_frequency(int32_t, uint32_t) {}
 HOST_DEFAULT uint32_t host_audio_position(int32_t) {
     return 0;
@@ -130,6 +134,9 @@ HOST_DEFAULT void host_audio_get_output(uint32_t *mode, uint32_t *flags) {
         *mode = 0;
     if (flags)
         *flags = 0;
+}
+HOST_DEFAULT const char *host_pad_native_name(void) {
+    return "Controller";
 }
 HOST_DEFAULT const char *host_pad_native_axes(void) {
     return "x,y,z,rz,rx,ry";

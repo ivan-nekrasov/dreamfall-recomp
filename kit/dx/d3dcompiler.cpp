@@ -61,6 +61,21 @@ void compile(X86 *c) {
     set_eax(c, S_OK);
 }
 } // namespace
+// ID3DXBuffer has ID3DBlob's vtable: a guest view holding a copy of the bytes, or 0.
+uint32_t d3d_blob_create(const void *bytes, uint32_t n) {
+    auto *obj = dx11::create(K_D3D_BLOB, IF_D3D_BLOB);
+    auto *o = obj ? dx11::get(obj) : nullptr;
+    if (!o)
+        return 0;
+    o->bytes = n;
+    o->data = heap_alloc(n ? n : 1, true, 16);
+    if (!o->data) {
+        com_release(obj);
+        return 0;
+    }
+    memcpy(gm_ptr(o->data), bytes, n);
+    return com_view(obj, IF_D3D_BLOB);
+}
 void d3dcompiler_register() {
     static const ComMethod methods[] = {{"QueryInterface", 3, com_QueryInterface},
                                         {"AddRef", 1, com_AddRef},

@@ -179,6 +179,12 @@ struct Batch {
         bytes.clear();
         state_version = 0;
     }
+    // Before the first put of a group, whose parts are read back one after another through float and integer
+    // pointers. Only there: the reader adds up the sizes.
+    void align() {
+        if (bytes.size() & 15)
+            bytes.resize((bytes.size() + 15) & ~size_t(15));
+    }
     size_t put(const void *p, size_t n) {
         size_t at = bytes.size();
         if (n) {
@@ -532,6 +538,10 @@ void host_d9_texture_upload(uint32_t id, uint32_t face, uint32_t level, const ui
     if (RenderThread *t = render_thread())
         t->sync([&] { backend()->upload(id, face, level, bytes, pitch); });
 }
+void host_d9_texture_video(uint32_t id) {
+    if (RenderThread *t = render_thread())
+        t->sync([&] { backend()->video_frame(id); });
+}
 int host_d9_texture_read(uint32_t id, uint32_t face, uint32_t level, uint8_t *bytes,
                          uint32_t pitch) {
     RenderThread *t = render_thread();
@@ -628,6 +638,7 @@ static void queue_draw(const HostD9Draw *draw, bool rejected) {
     c.draw = *draw;
     if (!rejected)
         predecode(c.draw);
+    b.align();
     c.at = b.put(draw->decl, draw->decl ? draw->decl_size : 0);
     c.draw.decl_size = draw->decl ? draw->decl_size : 0;
     b.put(draw->vconst, draw->vconst ? draw->vconst_count * 16u : 0);
@@ -649,6 +660,7 @@ static void queue_draw(const HostD9Draw *draw, bool rejected) {
     static const uint32_t zero_states[256] = {};
     static const uint8_t zero_set[256] = {};
     if (!draw->state_version || draw->state_version != b.state_version) {
+        b.align();
         b.state_at = b.put(draw->sampler_state ? draw->sampler_state : zero_samplers, 16 * 14 * 4);
         b.put(draw->render_state ? draw->render_state : zero_states, 256 * 4);
         b.put(draw->render_state_set ? draw->render_state_set : zero_set, 256);
@@ -682,6 +694,7 @@ void host_d9_clear(const HostD9Target *target, const int32_t viewport[4], uint32
     if (viewport)
         memcpy(c.r0, viewport, sizeof c.r0);
     c.a = rects ? count : 0;
+    b.align();
     c.at = b.put(rects, rects ? count * 16u : 0);
     c.b = flags;
     c.c = color;

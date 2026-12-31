@@ -15,6 +15,8 @@
 // no effect is parsed and no shader runs. Each unimplemented method reports
 // itself once, which turns a crash into the list of what this game's
 // rendering actually asks for.
+#include "d3d9_asm.h"
+#include "png_small.h"
 #include "com.h"
 #include "dx.h"
 #include "../runtime/guest.h"
@@ -2382,6 +2384,225 @@ static const ImportShim g_d3dx9_exports[] = {
     {"d3dx9_26.dll", "D3DXSaveSurfaceToFileInMemory", 5, X_D3DXSaveSurfaceToFileInMemory},
 };
 
+// ---- d3dx9_27: shader assembly, DDS textures from memory and small queries -----------------------
+uint32_t d3d_blob_create(const void *bytes, uint32_t n); // d3dcompiler.cpp
+bool d3d9_dds_info(const uint8_t *p, size_t n, uint32_t info[7]);
+bool d3d9_fill_from_dds(uint32_t texture_view, const uint8_t *p, size_t n);
+bool d3d9_surface_from_rgba(uint32_t surface_view, std::vector<uint8_t> rgba, uint32_t w, uint32_t h,
+                            uint32_t color_key);
+
+static const uint32_t D3DXERR_INVALIDDATAX = 0x88760b59u;
+
+// ID3DXInclude (Open, Close) lives in the guest.
+static bool guest_include(X86 *c, uint32_t include, const std::string &name, bool system, std::string &out) {
+    if (!include || !gm_valid(include, 4))
+        return false;
+    const uint32_t s = heap_alloc((uint32_t)name.size() + 1 + 8, true, 16);
+    if (!s)
+        return false;
+    memcpy(gm_ptr(s + 8), name.c_str(), name.size() + 1);
+    const uint32_t open[6] = {include, system ? 1u : 0u, s + 8, 0, s, s + 4};
+    const bool ok = (int32_t)guest_call(c, rd32(rd32(include)), open, 6) >= 0;
+    const uint32_t data = rd32(s), bytes = rd32(s + 4);
+    const bool readable = ok && data && gm_valid(data, bytes);
+    if (readable)
+        out.assign((const char *)gm_ptr(data), bytes);
+    if (ok) {
+        const uint32_t close[2] = {include, data};
+        guest_call(c, rd32(rd32(include) + 4), close, 2);
+    }
+    heap_free(s);
+    return readable;
+}
+// (pSrcData, SrcDataLen, pDefines, pInclude, Flags, ppShader, ppErrorMsgs)
+static void X_D3DXAssembleShader(X86 *c) {
+    const uint32_t src = arg(c, 0), n = arg(c, 1), defines = arg(c, 2), include = arg(c, 3), out = arg(c, 5),
+                   errors = arg(c, 6);
+    if (out)
+        wr32(out, 0);
+    if (errors)
+        wr32(errors, 0);
+    if (!src || !out || !gm_valid(src, n)) {
+        set_eax(c, D3DERR_INVALIDCALLX);
+        return;
+    }
+    d9asm::Options o;
+    for (uint32_t d = defines; d && gm_valid(d, 8) && rd32(d); d += 8)
+        o.defines.push_back({gm_str(rd32(d)), rd32(d + 4) ? gm_str(rd32(d + 4)) : ""});
+    o.include = [&](const std::string &name, bool system, std::string &text) {
+        return guest_include(c, include, name, system, text);
+    };
+    const std::string text((const char *)gm_ptr(src), n);
+    std::vector<uint32_t> tokens;
+    std::string why;
+    if (!d9asm::assemble(text, o, tokens, why)) {
+        LOGW("d3dx9: D3DXAssembleShader: %s\n%.600s", why.c_str(), text.c_str());
+        why = "memory: " + why + "\n";
+        if (errors)
+            wr32(errors, d3d_blob_create(why.c_str(), (uint32_t)why.size() + 1));
+        set_eax(c, D3DXERR_INVALIDDATAX);
+        return;
+    }
+    const uint32_t view = d3d_blob_create(tokens.data(), (uint32_t)tokens.size() * 4);
+    wr32(out, view);
+    set_eax(c, view ? D3D_OKX : 0x8007000eu);
+}
+static void X_D3DXCompileShader(X86 *c) {
+    d3dx_unavailable(c, "D3DXCompileShader", 7);
+}
+static void X_D3DXCompileShaderFromFileA(X86 *c) {
+    d3dx_unavailable(c, "D3DXCompileShaderFromFileA", 6);
+}
+static void X_D3DXGetShaderConstantTable(X86 *c) {
+    d3dx_unavailable(c, "D3DXGetShaderConstantTable", 1);
+}
+static void profile(X86 *c, const char *name, uint32_t &at) {
+    if (!at || !gm_valid(at, 8) || strcmp((const char *)gm_ptr(at), name)) {
+        at = heap_alloc(8, true, 16);
+        if (at)
+            memcpy(gm_ptr(at), name, strlen(name) + 1);
+    }
+    set_eax(c, at);
+}
+static void X_D3DXGetVertexShaderProfile(X86 *c) {
+    static uint32_t at = 0;
+    profile(c, "vs_3_0", at);
+}
+static void X_D3DXGetPixelShaderProfile(X86 *c) {
+    static uint32_t at = 0;
+    profile(c, "ps_3_0", at);
+}
+static void X_D3DXGetDriverLevel(X86 *c) {
+    set_eax(c, 900);
+}
+static void X_D3DXGetFVFVertexSize(X86 *c) {
+    const uint32_t fvf = arg(c, 0);
+    static const uint8_t position[8] = {0, 12, 16, 16, 20, 24, 28, 32};
+    uint32_t n = (fvf & 0x4002) == 0x4002 ? 16 : position[(fvf & 0xe) >> 1];
+    n += (fvf & 0x10 ? 12 : 0) + (fvf & 0x20 ? 4 : 0) + (fvf & 0x40 ? 4 : 0) + (fvf & 0x80 ? 4 : 0);
+    static const uint8_t coordinates[4] = {8, 12, 16, 4}; // D3DFVF_TEXTUREFORMAT2, 3, 4, 1
+    for (uint32_t i = 0; i < ((fvf >> 8) & 0xf); ++i)
+        n += coordinates[(fvf >> (16 + 2 * i)) & 3];
+    set_eax(c, n);
+}
+static bool image_info(uint32_t src, uint32_t n, uint32_t info[7]) {
+    if (!src || !gm_valid(src, n))
+        return false;
+    if (d3d9_dds_info(gm_ptr(src), n, info))
+        return true;
+    uint32_t w, h;
+    std::vector<uint8_t> rgba;
+    if (!png_small::read(gm_ptr(src), n, w, h, rgba))
+        return false;
+    const uint32_t v[7] = {w, h, 1, 1, 21, 3, 3}; // A8R8G8B8, texture, D3DXIFF_PNG
+    memcpy(info, v, sizeof v);
+    return true;
+}
+static void X_D3DXGetImageInfoFromFileInMemory(X86 *c) {
+    uint32_t info[7];
+    if (!image_info(arg(c, 0), arg(c, 1), info)) {
+        LOGW("d3dx9: D3DXGetImageInfoFromFileInMemory: %u bytes in no format known here", arg(c, 1));
+        set_eax(c, D3DXERR_INVALIDDATAX);
+        return;
+    }
+    if (arg(c, 2))
+        memcpy(gm_ptr(arg(c, 2)), info, sizeof info);
+    set_eax(c, D3D_OKX);
+}
+static uint32_t device_create_texture(X86 *c, uint32_t dev, uint32_t w, uint32_t h, uint32_t levels, uint32_t usage,
+                                      uint32_t format, uint32_t pool, uint32_t out) {
+    const uint32_t a[9] = {dev, w, h, levels, usage, format, pool, out, 0};
+    return guest_call(c, rd32(rd32(dev) + 23 * 4), a, 9); // IDirect3DDevice9::CreateTexture
+}
+// (pDevice, Width, Height, MipLevels, Usage, Format, Pool, ppTexture)
+static void X_D3DXCreateTexture(X86 *c) {
+    const uint32_t dev = arg(c, 0), w = arg(c, 1), h = arg(c, 2), levels = arg(c, 3), format = arg(c, 5);
+    if (!dev || !arg(c, 7)) {
+        set_eax(c, D3DERR_INVALIDCALLX);
+        return;
+    }
+    set_eax(c, device_create_texture(c, dev, w == ~0u ? 256 : std::max(w, 1u), h == ~0u ? 256 : std::max(h, 1u),
+                                     levels == ~0u ? 0 : levels, arg(c, 4), format ? format : 21, arg(c, 6),
+                                     arg(c, 7)));
+}
+// (pDevice, pSrcData, SrcDataSize, Width, Height, MipLevels, Usage, Format, Pool, Filter, MipFilter,
+//  ColorKey, pSrcInfo, pPalette, ppTexture). Sizes and levels: 0/-1 default, -2 no rounding, -3 as stored.
+static void X_D3DXCreateTextureFromFileInMemoryEx(X86 *c) {
+    const uint32_t dev = arg(c, 0), src = arg(c, 1), n = arg(c, 2), out = arg(c, 14);
+    uint32_t info[7];
+    if (out)
+        wr32(out, 0);
+    if (!dev || !out) {
+        set_eax(c, D3DERR_INVALIDCALLX);
+        return;
+    }
+    if (!image_info(src, n, info)) {
+        LOGW("d3dx9: D3DXCreateTextureFromFileInMemoryEx: %u bytes in no format known here", n);
+        set_eax(c, D3DXERR_INVALIDDATAX);
+        return;
+    }
+    // D3DX_SKIP_DDS_MIP_LEVELS: the file counts from a smaller level on, in pSrcInfo as well; the last one stays.
+    if (info[6] == 4 && arg(c, 10) != ~0u && info[3] > 1) {
+        const uint32_t skip = std::min(arg(c, 10) >> 26 & 0x1fu, info[3] - 1);
+        info[0] = std::max(info[0] >> skip, 1u);
+        info[1] = std::max(info[1] >> skip, 1u);
+        info[3] -= skip;
+    }
+    auto size = [](uint32_t want, uint32_t stored) { return want == 0 || want >= 0xfffffffdu ? stored : want; };
+    const uint32_t width = size(arg(c, 3), info[0]), height = size(arg(c, 4), info[1]);
+    uint32_t levels = arg(c, 5) == 0xfffffffdu ? info[3] : arg(c, 5) == ~0u ? 0 : arg(c, 5);
+    uint32_t chain = 1; // more levels than the size has are cut (D3DXCheckTextureRequirements)
+    while (std::max(width, height) >> chain)
+        ++chain;
+    levels = std::min(levels, chain);
+    const uint32_t format = arg(c, 7) == 0 || arg(c, 7) == 0xfffffffdu ? info[4] : arg(c, 7);
+    const uint32_t hr = device_create_texture(c, dev, width, height, levels,
+                                              arg(c, 6), format, arg(c, 8), out);
+    if ((int32_t)hr < 0) {
+        set_eax(c, hr);
+        return;
+    }
+    if (arg(c, 11))
+        log_once("d3dx9.texkey", "d3dx9: D3DXCreateTextureFromFileInMemoryEx: colour key %08x ignored", arg(c, 11));
+    if (info[6] != 4 || !d3d9_fill_from_dds(rd32(out), gm_ptr(src), n)) {
+        const uint32_t texture = rd32(out);
+        wr32(out, 0);
+        guest_call(c, rd32(rd32(texture) + 8), texture); // Release
+        set_eax(c, D3DXERR_INVALIDDATAX);
+        return;
+    }
+    if (arg(c, 12))
+        memcpy(gm_ptr(arg(c, 12)), info, sizeof info);
+    set_eax(c, D3D_OKX);
+}
+// (pDestSurface, pDestPalette, pDestRect, pSrcData, SrcDataSize, pSrcRect, Filter, ColorKey, pSrcInfo)
+static void X_D3DXLoadSurfaceFromFileInMemory(X86 *c) {
+    const uint32_t src = arg(c, 3), n = arg(c, 4);
+    uint32_t w, h;
+    std::vector<uint8_t> rgba;
+    if (arg(c, 2) || arg(c, 5) || !src || !gm_valid(src, n) || !png_small::read(gm_ptr(src), n, w, h, rgba) ||
+        !d3d9_surface_from_rgba(arg(c, 0), std::move(rgba), w, h, arg(c, 7))) {
+        LOGW("d3dx9: D3DXLoadSurfaceFromFileInMemory: %u bytes not loaded", n);
+        set_eax(c, D3DXERR_INVALIDDATAX);
+        return;
+    }
+    set_eax(c, D3D_OKX);
+}
+static const ImportShim g_d3dx9_27[] = {
+    {"d3dx9_27.dll", "D3DXAssembleShader", 7, X_D3DXAssembleShader},
+    {"d3dx9_27.dll", "D3DXCompileShader", 10, X_D3DXCompileShader},
+    {"d3dx9_27.dll", "D3DXCompileShaderFromFileA", 9, X_D3DXCompileShaderFromFileA},
+    {"d3dx9_27.dll", "D3DXGetShaderConstantTable", 2, X_D3DXGetShaderConstantTable},
+    {"d3dx9_27.dll", "D3DXGetVertexShaderProfile", 1, X_D3DXGetVertexShaderProfile},
+    {"d3dx9_27.dll", "D3DXGetPixelShaderProfile", 1, X_D3DXGetPixelShaderProfile},
+    {"d3dx9_27.dll", "D3DXGetDriverLevel", 1, X_D3DXGetDriverLevel},
+    {"d3dx9_27.dll", "D3DXGetFVFVertexSize", 1, X_D3DXGetFVFVertexSize},
+    {"d3dx9_27.dll", "D3DXGetImageInfoFromFileInMemory", 3, X_D3DXGetImageInfoFromFileInMemory},
+    {"d3dx9_27.dll", "D3DXCreateTexture", 8, X_D3DXCreateTexture},
+    {"d3dx9_27.dll", "D3DXCreateTextureFromFileInMemoryEx", 15, X_D3DXCreateTextureFromFileInMemoryEx},
+    {"d3dx9_27.dll", "D3DXLoadSurfaceFromFileInMemory", 9, X_D3DXLoadSurfaceFromFileInMemory},
+};
+
 void d3dx9_reset() {
     effects().clear();
 }
@@ -2398,6 +2619,11 @@ void d3dx9_register() {
     com_bind(IF_D3DXEFFECT, K_D3DXEFFECT);
     com_set_destructor(K_D3DXEFFECT, fx_destroy);
     imports_register(g_d3dx9_exports, std::size(g_d3dx9_exports));
+    static std::vector<ImportShim> shared(std::begin(g_d3dx9_exports), std::end(g_d3dx9_exports));
+    for (ImportShim &e : shared)
+        e.dll = "d3dx9_27.dll";
+    imports_register(shared.data(), shared.size());
+    imports_register(g_d3dx9_27, std::size(g_d3dx9_27));
     // The same exports under the D3DX DLL names other games link: Carbon
     // imports d3dx9_30.dll. The functions used here behave the same in both.
     static const char *const aliases[] = {"d3dx9_30.dll"};

@@ -81,8 +81,12 @@ enum Op : uint32_t {
     OP_TEXCOORD = 64,
     OP_TEXKILL = 65,
     OP_TEX = 66,
+    OP_TEXBEM = 67,
     OP_TEXREG2AR = 69,
     OP_TEXREG2GB = 70,
+    OP_TEXM3X3PAD = 73,
+    OP_TEXM3X3TEX = 74,
+    OP_TEXM3X3VSPEC = 77,
     OP_TEXLDL = 95,
     OP_EXPP = 78,
     OP_LOGP = 79,
@@ -118,6 +122,7 @@ struct Inst {
     Src src[4];
     uint32_t nsrc = 0;
     bool has_dst = false;
+    bool coissue = false; // ps_1_x "+": runs together with the instruction before it
     uint32_t ctrl = 0; // opcode-specific bits 16-23: texld 1 is texldp, 2 texldb;
                        // ifc/breakc: 1 >, 2 ==, 3 >=, 4 <, 5 !=, 6 <=
 };
@@ -135,6 +140,7 @@ struct Program {
     std::string why;
     uint32_t major = 0, minor = 0;
     bool pixel = false;
+    bool writes_fog = false; // a vertex shader with an oFog
     std::vector<Inst> code;
     std::vector<DclIn> inputs;
     std::vector<DclIn> outputs;                       // 3.0 vs: oN and what each one is

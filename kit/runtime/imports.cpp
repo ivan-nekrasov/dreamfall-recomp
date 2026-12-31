@@ -1,4 +1,5 @@
 #include "imports.h"
+#include "win32.h"
 #include "gdi32_internal.h"
 #include "user32_internal.h"
 #include "kernel32_internal.h"
@@ -504,6 +505,9 @@ bool imports_dispatch(X86 *c, uint32_t target) {
         log_msg(2, "-> %s (esp=%08x ret=%08x)", label(), c->r[R_ESP], ret_addr);
         recomp_seh_validate_chain(c, "import enter", label());
     }
+    static const bool throwing = recomp_env("TEST_THROW") != nullptr;
+    if (RECOMP_UNLIKELY(throwing))
+        recomp_test_throw(c, label());
     // TEST ONLY: the earlier phase of an in-run A/B (RECOMP_AB_PERIOD, platform/ab_phase.h)
     // repeats the per-call work this replaced - the label copy, the level reads and the
     // chain-check calls - so the two can be compared on the same scene.
@@ -671,6 +675,7 @@ void imports_init() {
     done = true;
     imports_register(g_kernel32_shims, g_kernel32_shim_count);
     kernel32_wide_register();
+    win32_extra_register();
     oleaut32_register();
     misc_dlls_register();
     comctl32_register();

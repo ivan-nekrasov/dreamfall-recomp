@@ -30,6 +30,7 @@
 #include <cctype>
 #include <set>
 #include <string>
+#include <array>
 #include <thread>
 #include <vector>
 
@@ -174,10 +175,24 @@ static bool pefile_sections(ExpectedImage &out, std::string &err) {
 #define POP_VENV_PYTHON ".venv/bin/python"
 #endif
     // The interpreter that configured the build (CTest passes RECOMP_PYTHON), else
-    // the checkout's venv relative to the working directory.
+    // search the checkout's venv relative to the working directory before falling back to python3.
     const char *python = recomp_env("PYTHON");
+    std::string py;
+    if (python && *python) {
+        py = python;
+    } else {
+        for (const char *cand : {POP_VENV_PYTHON, "../../../" POP_VENV_PYTHON, "../../" POP_VENV_PYTHON}) {
+            if (FILE *f = fopen(cand, "rb")) {
+                fclose(f);
+                py = cand;
+                break;
+            }
+        }
+        if (py.empty())
+            py = "python3";
+    }
     const std::string cmd_s =
-        std::string(python && *python ? python : POP_VENV_PYTHON) +
+        py +
         " -c \""
         "import pefile;pe=pefile.PE('" RECOMP_DEVELOPER_EXE "');b=pe.OPTIONAL_HEADER.ImageBase;"
         "print('IMAGE %x %x %x' % (b, pe.OPTIONAL_HEADER.SizeOfImage, "
@@ -1460,6 +1475,13 @@ static void test_files(X86 *c) {
         fclose(f);
     check(got == 64 && memcmp(host, g_mem + buf, 64) == 0, "the bytes match the host file");
 
+    {
+        const uint32_t high = heap_alloc(4, true);
+        wr32(high, 0);
+        check(call_import(c, "KERNEL32.dll", "SetFilePointer", {h, 0x90000000u, high, 0}) == 0x90000000u && rd32(high) == 0,
+              "SetFilePointer takes the low part as unsigned when there is a high part");
+        heap_free(high);
+    }
     check(call_import(c, "KERNEL32.dll", "SetFilePointer", {h, 16, 0, 0}) == 16,
           "SetFilePointer to 16");
     check(call_import(c, "KERNEL32.dll", "ReadFile", {h, buf, 8, read_count, 0}) == 1 &&
@@ -1478,6 +1500,25 @@ static void test_files(X86 *c) {
     uint32_t attributes = call_import(c, "KERNEL32.dll", "GetFileAttributesA", {dirname});
     check(attributes != 0xffffffffu && (attributes & 0x10),
           "GetFileAttributesA of the executable's directory reports a directory");
+
+    {
+        // "*.*" is every name on Windows, with or without a dot in it.
+        const uint32_t all = put_str("*.*"), found = scratch_block(0x140);
+        const uint32_t walk = call_import(c, "KERNEL32.dll", "FindFirstFileA", {all, found});
+        bool dir = false;
+        if (walk != 0xffffffffu) {
+            do
+                dir |= (rd32(found) & 0x10) && gm_str(found + 44).find('.') == std::string::npos;
+            while (call_import(c, "KERNEL32.dll", "FindNextFileA", {walk, found}));
+            call_import(c, "KERNEL32.dll", "FindClose", {walk});
+        }
+        check(dir, "FindFirstFileA(\"*.*\") lists a directory without a dot");
+        const uint32_t caps = scratch_block(64), bad = 2; // MMSYSERR_BADDEVICEID
+        check(call_import(c, "WINMM.dll", "waveOutGetID", {0, caps}) == bad &&
+                  call_import(c, "WINMM.dll", "waveOutGetDevCapsA", {0, caps, 52}) == bad &&
+                  call_import(c, "WINMM.dll", "waveInOpen", {caps, 0, caps, 0, 0, 0}) == bad,
+              "wave devices that are not there");
+    }
 
     // The executable's stem may also name logs or configuration files. Walk
     // until exhaustion instead of assuming exactly two matches or their order.
@@ -1779,6 +1820,33 @@ static void test_guest_pause(X86 *c) {
     stop.store(true);
     reader.join();
     check(!backwards.load(), "40 holds with a reader running: the clock never went back");
+    // The microsecond counter too, when the reading of the clock was taken before the release and used after it.
+    host_guest_clock_hold(true);
+    ms(20);
+    const uint64_t stale = os_monotonic_ns() / 1000ull, held_us = host_guest_clock_us(stale);
+    ms(20);
+    host_guest_clock_hold(false);
+    check(host_guest_clock_us(stale) >= held_us, "a reading taken before the release does not step back");
+    stop.store(false);
+    backwards.store(false);
+    std::thread counter([&] {
+        uint64_t last = host_guest_clock_us(os_monotonic_ns() / 1000ull);
+        while (!stop.load()) {
+            const uint64_t now = host_guest_clock_us(os_monotonic_ns() / 1000ull);
+            if (now < last)
+                backwards.store(true);
+            last = now;
+        }
+    });
+    for (int i = 0; i < 40; ++i) {
+        host_guest_clock_hold(true);
+        ms(2);
+        host_guest_clock_hold(false);
+        ms(1);
+    }
+    stop.store(true);
+    counter.join();
+    check(!backwards.load(), "nor does the microsecond counter with a reader running");
     // A pinned clock is its owner's: never held.
     host_set_time_source_pinned(1000, 50);
     host_guest_clock_hold(true);
@@ -2619,6 +2687,19 @@ static void test_windows(X86 *c) {
     check(call_import(c, "USER32.dll", "PeekMessageA", {msg, 0, 0, 0, 1}) == 1 &&
               rd32(msg + 4) == 0x0102 && rd32(msg + 8) == 'a',
           "the WM_CHAR carries 'a'");
+
+    for (const auto &k : {std::array<uint32_t, 3>{'1', 1, '!'}, {'1', 0, '1'}, {0x65, 0, '5'}, {0x6b, 0, '+'}, {0x6e, 0, '.'},
+                          {0xba, 0, ';'}, {0xba, 1, ':'}, {0xdb, 1, '{'}}) {
+        host_set_key_state(0x10, k[1] != 0);
+        wr32(msg, hwnd);
+        wr32(msg + 4, 0x0100);
+        wr32(msg + 8, k[0]);
+        const uint32_t made = call_import(c, "USER32.dll", "TranslateMessage", {msg});
+        call_import(c, "USER32.dll", "PeekMessageA", {msg, 0, 0, 0, 1});
+        check(made == 1 && rd32(msg + 4) == 0x0102 && rd32(msg + 8) == k[2], "key %02x with shift %u types '%c'", k[0], k[1],
+              (char)k[2]);
+    }
+    host_set_key_state(0x10, false);
 
     // Message filters, and an empty queue reports the documented error rather
     // than a message the system never sent.
@@ -5432,8 +5513,38 @@ static void test_kernel32_wide() {
     wr32(s, (uint32_t)ft);
     wr32(s + 4, (uint32_t)(ft >> 32));
     check(call_import(&c, "KERNEL32.dll", "FileTimeToLocalFileTime", {s, s + 16}) == 1 &&
-              rd32(s) == rd32(s + 16) && rd32(s + 4) == rd32(s + 20),
-          "FileTimeToLocalFileTime identity");
+              call_import(&c, "KERNEL32.dll", "LocalFileTimeToFileTime", {s + 16, s + 24}) == 1 &&
+              rd32(s) == rd32(s + 24) && rd32(s + 4) == rd32(s + 28),
+          "FileTimeToLocalFileTime and back");
+    {
+        // UTF-8 and the part of Windows-1252 that is not Latin-1, both ways.
+        const char utf8[] = "\xd0\x96\xe2\x80\x94!", ansi[] = "\x93\x85\xe9";
+        memcpy(g_mem + s, utf8, sizeof utf8);
+        check(call_import(&c, "KERNEL32.dll", "MultiByteToWideChar", {65001, 0, s, 0xffffffffu, fd, 16}) == 4 &&
+                  rd16(fd) == 0x416 && rd16(fd + 2) == 0x2014 && rd16(fd + 4) == '!' && !rd16(fd + 6),
+              "MultiByteToWideChar decodes UTF-8");
+        check(call_import(&c, "KERNEL32.dll", "WideCharToMultiByte", {65001, 0, fd, 0xffffffffu, s + 32, 16, 0, 0}) == 7 &&
+                  !memcmp(g_mem + s + 32, utf8, 7),
+              "WideCharToMultiByte encodes UTF-8");
+        memcpy(g_mem + s, ansi, sizeof ansi);
+        check(call_import(&c, "KERNEL32.dll", "MultiByteToWideChar", {0, 0, s, 3, fd, 16}) == 3 && rd16(fd) == 0x201c &&
+                  rd16(fd + 2) == 0x2026 && rd16(fd + 4) == 0xe9,
+              "MultiByteToWideChar reads Windows-1252 punctuation");
+        check(call_import(&c, "KERNEL32.dll", "WideCharToMultiByte", {0, 0, fd, 3, s + 32, 16, 0, 0}) == 3 &&
+                  !memcmp(g_mem + s + 32, ansi, 3),
+              "WideCharToMultiByte writes it back");
+        // GetCurrentThread's pseudo handle becomes a real one, and each duplicate is closed by itself.
+        check(call_import(&c, "KERNEL32.dll", "DuplicateHandle", {0xffffffffu, 0xfffffffeu, 0xffffffffu, s, 0, 0, 2}) == 1 &&
+                  rd32(s) != 0xfffffffeu && rd32(s) != 0,
+              "DuplicateHandle of the current thread");
+        const uint32_t thread = rd32(s);
+        check(call_import(&c, "KERNEL32.dll", "DuplicateHandle", {0xffffffffu, thread, 0xffffffffu, s, 0, 0, 2}) == 1 &&
+                  call_import(&c, "KERNEL32.dll", "CloseHandle", {thread}) == 1 &&
+                  call_import(&c, "KERNEL32.dll", "CloseHandle", {rd32(s)}) == 1,
+              "both duplicates close");
+    }
+    wr32(s, (uint32_t)ft);
+    wr32(s + 4, (uint32_t)(ft >> 32));
     check(call_import(&c, "KERNEL32.dll", "FileTimeToSystemTime", {s, fd}) == 1 &&
               rd16(fd) == 2000 && rd16(fd + 2) == 1 && rd16(fd + 4) == 0 && rd16(fd + 6) == 2 &&
               rd16(fd + 8) == 3 && rd16(fd + 10) == 4 && rd16(fd + 12) == 6 && rd16(fd + 14) == 123,
@@ -6383,6 +6494,26 @@ static void test_user32_window_model() {
     check(call_import(&c, "USER32.dll", "GetMonitorInfoW", {1, s + 0x400}) == 1 &&
               rd32(s + 0x40c) == rd32(s + 0x308),
           "monitor geometry");
+    {
+        const uint32_t info = s + 0x400, device = s + 0x500, name = s + 0x700;
+        wr32(info, 72);
+        check(call_import(&c, "USER32.dll", "GetMonitorInfoA", {1, info}) == 1 && rd32(info + 12) == rd32(s + 0x308) &&
+                  rd32(info + 36) == 1 && !strcmp(gm_str(info + 40).c_str(), "\\\\.\\DISPLAY1"),
+              "GetMonitorInfoA: geometry, primary, device name");
+        wr32(device, 424);
+        check(call_import(&c, "USER32.dll", "EnumDisplayDevicesA", {0, 0, device, 0}) == 1 &&
+                  !strcmp(gm_str(device + 4).c_str(), "\\\\.\\DISPLAY1") && (rd32(device + 164) & 5) == 5,
+              "EnumDisplayDevicesA: the one adapter, attached and primary");
+        check(call_import(&c, "USER32.dll", "EnumDisplayDevicesA", {0, 1, device, 0}) == 0, "and no second one");
+        gm_put_str(name, "GetMonitorInfoA", 32);
+        gm_put_str(name + 32, "USER32", 32);
+        const uint32_t user = call_import(&c, "KERNEL32.dll", "GetModuleHandleA", {name + 32});
+        check(call_import(&c, "KERNEL32.dll", "GetProcAddress", {user, name}) != 0, "found by GetProcAddress");
+    }
+    check(call_import(&c, "KERNEL32.dll", "SetConsoleCtrlHandler", {0, 1}) == 1, "SetConsoleCtrlHandler");
+    for (const auto &k : {std::pair<uint32_t, uint32_t>{0x70, 0x3b}, {0x7a, 0x57}, {0x7b, 0x58}, {0x25, 0x4b}, {0x26, 0x48},
+                          {0x27, 0x4d}, {0x28, 0x50}, {0x60, 0x52}, {0x69, 0x49}, {0xba, 0x27}, {0xc0, 0x29}, {0xdb, 0x1a}})
+        check(call_import(&c, "USER32.dll", "MapVirtualKeyA", {k.first, 0}) == k.second, "scan code of key %02x", k.first);
     while (call_import(&c, "USER32.dll", "PeekMessageW", {msg, 0, 0, 0, 1})) {
         call_import(&c, "USER32.dll", "DispatchMessageW", {msg});
     }

@@ -463,6 +463,7 @@ AVX_OPERAND_RE = re.compile(r"\b(?:YMM[0-7]|ymmword)\b")
 VECTOR_MNEM = frozenset((
     "STMXCSR", "LDMXCSR", "FXSAVE", "FXRSTOR", "SFENCE", "LFENCE", "MFENCE",
     "PREFETCHNTA", "PREFETCHT0", "PREFETCHT1", "PREFETCHT2", "MOVNTI", "CLFLUSH",
+    "FEMMS",  # 3DNow!: opens AMD-only code paths, which CPUID never advertises
 ))
 
 
@@ -780,6 +781,7 @@ FLAG_EFFECT = {
     "BSR": (frozenset(("zf",)), NO_FLAGS),
     "BSF": (frozenset(("zf",)), NO_FLAGS),
     "SAHF": (frozenset(("cf", "pf", "af", "zf", "sf")), NO_FLAGS),
+    "LAHF": (NO_FLAGS, frozenset(("cf", "pf", "af", "zf", "sf"))),
     "POPFD": (ALL_FLAGS, NO_FLAGS),
     "PUSHFD": (NO_FLAGS, ALL_FLAGS),
     "POPF": (ALL_FLAGS, NO_FLAGS),
@@ -1393,10 +1395,13 @@ class Image(object):
     REP_PREFIX = {"rep": "REP", "repe": "REPE", "repz": "REPE",
                   "repne": "REPNE", "repnz": "REPNE"}
     #: Mnemonics capstone spells differently from the listing grammar.
-    MNEM_ALIAS = {"POPAL": "POPAD", "PUSHAL": "PUSHAD",
+    MNEM_ALIAS = {
+        # capstone's spelling: the listing's
+        "FCOMPI": "FCOMIP", "FUCOMPI": "FUCOMIP",
+        "POPAL": "POPAD", "PUSHAL": "PUSHAD",
                   "POPFL": "POPFD", "PUSHFL": "PUSHFD",
                   "CWTL": "CWDE", "CLTD": "CDQ", "CBTW": "CBW",
-                  "IRETD": "IRET"}
+                  "IRETD": "IRET", "XLATB": "XLAT"}
 
     def _size_word(self, nbytes, mnem):
         if mnem.startswith("F") and mnem not in self.X87_INT:
@@ -1418,9 +1423,6 @@ class Image(object):
         if op.type == X.X86_OP_IMM:
             return "-0x%x" % -op.imm if op.imm < 0 else "0x%x" % op.imm
         if op.type == X.X86_OP_MEM:
-            word = self._size_word(op.size, mnem)
-            if word is None:
-                raise TranslateError("unknown operand width %d" % op.size)
             parts = []
             if op.mem.base:
                 parts.append(ci.reg_name(op.mem.base).upper())
@@ -1431,6 +1433,11 @@ class Image(object):
                              else "0x%x" % op.mem.disp)
             inner = " + ".join(parts)
             seg = ci.reg_name(op.mem.segment).upper() if op.mem.segment else ""
+            if op.size in (14, 28, 94, 108) and mnem in self.X87_INT:
+                return "%s[%s]" % (seg + ":" if seg else "", inner)
+            word = self._size_word(op.size, mnem)
+            if word is None:
+                raise TranslateError("unknown operand width %d" % op.size)
             return "%s ptr %s[%s]" % (word, seg + ":" if seg else "", inner)
         raise TranslateError("unknown capstone operand type %d" % op.type)
 
@@ -1447,7 +1454,8 @@ class Image(object):
         mnem = words[-1].upper()
         mnem = self.MNEM_ALIAS.get(mnem, mnem)
         ops = [self._op_text(ci, o, mnem) for o in ci.operands]
-        if rep or mnem in Translator.STRING_MNEM:
+        if (rep and rep != "LOCK") or (mnem in Translator.STRING_MNEM
+                                       and not any(XMM_RE.match(o) for o in ops)):
             ops = []            # implicit ES:EDI / ESI operands carry nothing
         text = "%08x  %s%s%s" % (ci.address, mnem, "." + rep if rep else "",
                                  (" " + ",".join(ops)) if ops else "")
@@ -1659,6 +1667,35 @@ def seh_restore_sites(fn):
     return result
 
 
+def ms_eh_prolog(fn):
+    """The C runtime's _EH_prolog and __SEH_prolog, by shape (static copies have no name).
+
+    They publish a registration and set EBP for their caller, so the checkpoint belongs after the CALL."""
+    if len(fn.insns) > 24 or fn.insns[-1].mnem != "RET":
+        return False
+    writes = any(ins.mnem == "MOV" and ins.ops and "FS:[0x0]" in ins.ops[0] for ins in fn.insns)
+    return writes and any(ins.mnem == "LEA" and ins.ops[0] == "EBP" and "ESP" in ins.ops[1]
+                          for ins in fn.insns)
+
+
+def ms_frame_sites(fn):
+    """MOV FS:[0],ESP: a Microsoft C++ function publishing its own registration."""
+    sites = set()
+    for i, ins in enumerate(fn.insns):
+        if ins.mnem == "MOV" and len(ins.ops) == 2 and i not in fn.seh_sites:
+            try:
+                dst, src = [parse_operand(o) for o in ins.ops]
+            except TranslateError:
+                continue
+            if seh_chain_operand(dst) and src.kind == "reg" and src.reg == R_ESP and src.size == 32:
+                sites.add(i)
+    return sites
+
+
+EH_ENTER = ("{ jmp_buf *b_ = recomp_eh_enter(c); "
+            "if (RECOMP_SETJMP(*b_)) { recomp_eh_land(c); return; } }")
+
+
 def seh_frame_sites(fn, image=None):
     """Map establishing MOV/helper CALL indices to their handler addresses."""
     sites = {}
@@ -1811,6 +1848,7 @@ class Translator(object):
         #: the fall-through instead of a jump onto the padding that follows.
         self.noreturn_callees = set()
         self.seh_helpers = set()
+        self.eh_prologs = set()  # see ms_eh_prolog
         #: Does a pointer to this address name data rather than code? The
         #: driver installs its judgement before the first translation pass
         #: (see main); until then nothing is taken for a literal.
@@ -2679,6 +2717,9 @@ class Translator(object):
         fn.pushed_continuations = self.live_continuations(fn)
         fn.seh_sites = seh_frame_sites(fn, self.image)
         fn.seh_restores = seh_restore_sites(fn)
+        if ms_eh_prolog(fn):
+            self.eh_prologs.add(fn.addr)
+        fn.eh_sites = set() if fn.addr in self.eh_prologs else ms_frame_sites(fn)
         self.strict = strict
         for i, ins in enumerate(fn.insns):
             if ins.mnem == "JMP" and ins.ops and not ins.ops[0].startswith("0x"):
@@ -2950,7 +2991,15 @@ class Translator(object):
                 # provides; a load of CS is an invalid opcode on the CPU too.
                 # These come from data Ghidra decoded as code.
                 return ["recomp_int(c, 6u);"] if dst.imm == SEGMENT_SELECTOR["CS"] else [";"]
+            if (src.kind == "mem" and src.base == R_EBP and src.index is None and not src.seg
+                    and src.disp in (-0x18, 0xffffffe8) and dst.kind == "reg" and dst.reg == R_ESP and size == 32):
+                # The first instruction of an __except block, entered from the filter's caller.
+                L.append("if (recomp_seh_pending_target()) recomp_eh_except(c, %s);" % hexlit(ins.addr))
             L.append(write_op(dst, size, read_op(src, size)))
+            if i in fn.eh_sites:
+                L.append(EH_ENTER)
+            elif i not in fn.seh_sites and (seh_chain_operand(dst) or i in fn.seh_restores):
+                L.append("recomp_eh_unlink(c);")
             if (fn.seh_sites and (seh_chain_operand(dst) or i in fn.seh_sites)
                     and src.kind == "reg" and src.size == 32):
                 L.append("c->eip = %s;" % hexlit(ins.addr))
@@ -2992,6 +3041,9 @@ class Translator(object):
                 L.append("uint32_t t_ = atomic_xchg32(ad_, %s);" % read_op(r_, size))
                 L.append(write_op(r_, size, "t_"))
                 return L
+            # The address first: the register written may be part of it (XCHG AL,[EAX]).
+            if b.kind == "mem":
+                a, b = b, a
             a = self.rmw(a, size, L)
             L.append("uint32_t t_ = %s;" % read_op(a, size))
             L.append(write_op(a, size, read_op(b, size)))
@@ -3079,6 +3131,8 @@ class Translator(object):
             return L
 
         if m == "POP":
+            if ops[0].kind == "sreg":
+                return ["c->r[4] += 4;"]  # a segment load means nothing in the flat model (see MOV)
             size = operand_size(ops, hint=32)
             if size == 16:
                 L.append("uint32_t v_ = rd16(c->r[4]); c->r[4] += 2;")
@@ -3089,7 +3143,7 @@ class Translator(object):
             L.append("uint32_t v_ = rd32(c->r[4]); c->r[4] += 4;")
             L.append(write_op(ops[0], 32, "v_"))
             if i in fn.seh_restores:
-                L.append("c->eip = %s; recomp_seh_frame_leave(c);" % hexlit(ins.addr))
+                L.append("c->eip = %s; recomp_seh_frame_leave(c); recomp_eh_unlink(c);" % hexlit(ins.addr))
             return L
 
         if m == "PUSHAD":
@@ -3249,10 +3303,16 @@ class Translator(object):
             dst, src = ops
             idx = read_op(src, size)
             if dst.kind == "mem":
-                L.append("uint32_t bi_ = %s;" % idx)
-                L.append("uint32_t ad_ = %s + 4u * (bi_ >> 5);" % addr_expr(dst))
-                dst = Op("mem", size=32, addr_c="ad_")
-                bit = "(bi_ & 31u)"
+                # A register index is signed and reaches beyond the operand; an immediate one does not.
+                if src.kind == "imm":
+                    L.append("uint32_t bi_ = %s;" % idx)
+                    L.append("uint32_t ad_ = %s;" % addr_expr(dst))
+                else:
+                    L.append("uint32_t bi_ = (uint32_t)(int32_t)(%s)(%s);" % (stype(size), idx))
+                    L.append("uint32_t ad_ = %s + %du * (uint32_t)((int32_t)bi_ >> %d);"
+                             % (addr_expr(dst), size // 8, 5 if size == 32 else 4))
+                dst = Op("mem", size=size, addr_c="ad_")
+                bit = "(bi_ & %du)" % (size - 1)
             else:
                 L.append("uint32_t bi_ = (%s) & %du;" % (idx, size - 1))
                 bit = "bi_"
@@ -3270,8 +3330,9 @@ class Translator(object):
         if m in ("BSR", "BSF"):
             # With a zero source the destination is architecturally undefined;
             # unicorn (and AMD) leave it unchanged, so pass the old value in.
-            L.append(write_op(ops[0], 32, "%s32_f(c, %s, %s)"
-                              % (m.lower(), read_op(ops[0], 32), read_op(ops[1], 32))))
+            size = operand_size(ops, hint=32)
+            L.append(write_op(ops[0], size, "%s32_f(c, %s, %s)"
+                              % (m.lower(), read_op(ops[0], size), read_op(ops[1], size))))
             return L
 
         if m in SETCC:
@@ -3338,6 +3399,8 @@ class Translator(object):
                     L.append("c->eip = %s;" % hexlit(ins.addr))
                     L.append("{ jmp_buf *b_ = recomp_seh_frame_adopt(c); "
                              "if (b_) { if (setjmp(*b_)) { recomp_seh_land(c); return; } } }")
+                if t in self.eh_prologs:
+                    L.append(EH_ENTER)
                 if t in self.noreturn_callees:
                     # The callee throws or exits; what follows is padding and
                     # tables, never code.  Reaching this line means it came
@@ -3505,14 +3568,18 @@ class Translator(object):
                 keep = "<" if m in ("MINSD", "MINSS") else ">"
                 L.append("{ %s a_ = %s, b_ = %s; %s }"
                          % (t, scalar(dst, single), scalar(src, single),
-                            store_scalar(dst, "b_ %s a_ ? a_ : b_" % keep, single)))
+                            store_scalar(dst, "a_ %s b_ ? a_ : b_" % keep, single)))
             elif m in ("COMISD", "UCOMISD", "COMISS", "UCOMISS"):
                 L.append("recomp_comis(c, %s, %s);" % (scalar(dst, single), scalar(src, single)))
             elif m in ("CVTSI2SD", "CVTSI2SS"):
                 L.append(store_scalar(dst, "(%s)(int32_t)%s" % ("float" if single else "double",
                                                                 read_op(src, 32)), single))
             elif m in ("CVTTSD2SI", "CVTTSS2SI"):
-                L.append(write_op(dst, 32, "(uint32_t)(int32_t)%s" % scalar(src, single)))
+                # The mnemonic's suffix is the destination's: the SS in the middle names the source.
+                # Out of range, and for a NaN, the CPU gives the integer indefinite value.
+                L.append("double v_ = (double)%s;" % scalar(src, m == "CVTTSS2SI"))
+                L.append(write_op(dst, 32, "(v_ > -2147483649.0 && v_ < 2147483648.0) ? "
+                                           "(uint32_t)(int32_t)v_ : 0x80000000u"))
             elif m == "CVTSD2SS":
                 L.append(store_scalar(dst, "(float)%s" % scalar(src, False), True))
             elif m == "CVTSS2SD":
@@ -3607,7 +3674,7 @@ class Translator(object):
             return ["c->fpu_sw &= (uint16_t)~0x80ffu;"]
 
         # ------------------------------------------------------------ x87 --
-        if m.startswith("F"):
+        if m.startswith("F") and m != "FEMMS":
             return self.emit_x87(fn, ins, m, ops)
 
         if is_vector_insn(m, ins.ops or ()):
@@ -3975,20 +4042,20 @@ class Translator(object):
         # PC=00 turns an exact 16777217 into 16777216.
         UNARY = {"FABS": "fabs(%s)", "FCHS": "-(%s)",
                  "FSQRT": "fx87(c, sqrt(%s))",
-                 "FSIN": "fx87_exact(c, sin(%s))",
-                 "FCOS": "fx87_exact(c, cos(%s))",
                  "FRNDINT": "fx87_exact(c, fround_cw(c, %s))"}
         if m in UNARY:
             return [setst(0, UNARY[m] % st(0))]
-        if m == "FPTAN":
+        if m in ("FSIN", "FCOS", "FPTAN", "FSINCOS"):
+            # C2 says whether the operand was in range; the C runtime tests it after each of these.
             L.append("double v_ = %s;" % st(0))
-            L.append(setst(0, "fx87_exact(c, tan(v_))"))
-            L.append("fpush(c, 1.0);")
-            return L
-        if m == "FSINCOS":
-            L.append("double v_ = %s;" % st(0))
-            L.append(setst(0, "fx87_exact(c, sin(v_))"))
-            L.append("fpush(c, fx87_exact(c, cos(v_)));")
+            L.append("if (x87_trig_range(c, &v_)) {")
+            L.append("    " + setst(0, "fx87_exact(c, %s(v_))"
+                                    % {"FCOS": "cos", "FPTAN": "tan"}.get(m, "sin")))
+            if m == "FPTAN":
+                L.append("    fpush(c, 1.0);")
+            if m == "FSINCOS":
+                L.append("    fpush(c, fx87_exact(c, cos(v_)));")
+            L.append("}")
             return L
         if m == "FSCALE":
             return [setst(0, "fx87_exact(c, fscale(%s, %s))" % (st(0), st(1)))]
@@ -4042,7 +4109,7 @@ class Translator(object):
         if m == "FLDCW":
             return ["x87_set_cw(c, rd16(%s));" % addr_expr(ops[0])]
         if m == "FFREE":
-            return [";"]
+            return ["c->fpu_tag |= (uint16_t)(3u << (2u * ((c->fpu_top + %du) & 7u)));" % ops[-1].sti]
         if m in ("FSAVE", "FNSAVE"):
             return ["x87_fnsave(c, %s);" % addr_expr(ops[0])]
         if m == "FRSTOR":
@@ -4374,6 +4441,8 @@ def main():
     os.makedirs(args.out, exist_ok=True)
     chunks = []
 
+    refusals = {}  # body -> why the emitter refused it, for the entry_points warning
+
     def accepts(fn, reached=False):
         """Can the emitter translate every instruction of this block?
 
@@ -4423,9 +4492,11 @@ def main():
             tr.prepare(fn)
             tr.translate(fn)
             return True
-        except TranslateError:
+        except TranslateError as e:
+            refusals[fn.addr] = str(e)
             return False
-        except Exception:                       # noqa: BLE001
+        except Exception as e:                  # noqa: BLE001
+            refusals[fn.addr] = repr(e)
             return False
         finally:
             del tr.notes[notes:]
@@ -4676,6 +4747,10 @@ def main():
             section_end = next((end for lo, end, _ in image.exec_ranges if lo <= t < end), t)
             span_index = bisect_right(listed_starts, t) - 1
             span_end = span_ends[listed_starts[span_index]] if span_index >= 0 else section_end
+            if span_end <= t:
+                # The listed function before it ends earlier, perhaps in another section (Miles keeps
+                # its mixers in one of their own): the next listed start is the ceiling then.
+                span_end = listed_starts[span_index + 1] if span_index + 1 < len(listed_starts) else section_end
             bounds = (t, min(section_end, span_end))
         if not protected:
             section_end = next((end for lo, end, _ in image.exec_ranges if lo <= t < end), t)
@@ -5024,7 +5099,7 @@ def main():
             # the run that needed it still calls an address the translation
             # does not carry, and the only symptom is a null call much later.
             print("  entry_points: %08x was NOT adopted as a function "
-                  "(already owned, or its recovery did not validate)" % addr,
+                  "(%s)" % (addr, refusals.get(addr, "already owned, or its recovery did not validate")),
                   file=sys.stderr)
 
     scanned_pointers = False
@@ -5073,6 +5148,13 @@ def main():
             if fn in retired_finally_bodies:
                 continue
             for i, ins in enumerate(fn.insns):
+                # MOV EAX,imm32 / RET ends a C++ catch block: the C runtime continues the function there.
+                if (ins.mnem == "MOV" and i + 1 < len(fn.insns) and fn.contiguous[i]
+                        and fn.insns[i + 1].mnem == "RET" and ins.ops[0] == "EAX"
+                        and ins.ops[1].startswith("0x")):
+                    after = int(ins.ops[1], 16)
+                    if image.is_exec(after) and abs(after - ins.addr) < 0x10000:
+                        changed |= resolve(after, listed, fn, continuation=True)
                 # PUSH imm32 / RET names a continuation just as a direct JMP
                 # does; do not depend on heuristic pointer discovery for it.
                 changed |= resolve(tr.push_ret_target(fn, i), listed, fn)

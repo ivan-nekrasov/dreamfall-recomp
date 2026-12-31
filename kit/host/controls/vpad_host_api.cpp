@@ -56,6 +56,9 @@ int host_pad_rumble_pulse(uint32_t owner, uint16_t low, uint16_t high, uint32_t 
     return controls::vpad().rumble_pulse(owner, low, high, ms, os_monotonic_ns()) ? 1 : -1;
 }
 
+const char *host_pad_native_name(void) {
+    return RECOMP_CONTROLS_NATIVE_NAME;
+}
 const char *host_pad_native_axes(void) {
     return RECOMP_CONTROLS_NATIVE_AXES;
 }

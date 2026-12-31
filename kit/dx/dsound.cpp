@@ -448,19 +448,25 @@ float pcm_peak(uint32_t addr, uint32_t bytes, uint32_t bits) {
 // Buffers that have already announced themselves. One line per buffer, on its
 // first Play, so a live run says what it handed the host without a per-refill
 // flood.
+int32_t heard_volume(const ComObj *b) {
+    constexpr uint32_t STICKYFOCUS = 0x4000u, GLOBALFOCUS = 0x8000u;
+    return host_app_active() || (b->buf_flags & (STICKYFOCUS | GLOBALFOCUS)) ? b->volume : DSBVOLUME_MIN;
+}
 std::vector<uint32_t> &announced() {
     static auto *v = new std::vector<uint32_t>();
     return *v;
 }
 
 void announce_once(const ComObj *b, uint32_t from) {
+    if (announced().size() >= 256) // enough to read; the list is searched at every Play
+        return;
     for (uint32_t id : announced())
         if (id == b->id)
             return;
     announced().push_back(b->id);
-    LOGW("dsound: buffer %u first play on channel %d: %u Hz, %u ch, %u bit, "
+    LOGW("dsound: buffer %u (flags %x) first play on channel %d: %u Hz, %u ch, %u bit, "
          "%u bytes from %u, %s, peak %.3f",
-         b->id, b->channel, b->frequency ? b->frequency : b->rate, b->nchannels, b->bits,
+         b->id, b->buf_flags, b->channel, b->frequency ? b->frequency : b->rate, b->nchannels, b->bits,
          b->buf_bytes, from, b->looping ? "looping" : "one-shot",
          (double)pcm_peak(b->buf_pixels, b->buf_bytes, b->bits));
 }
@@ -477,7 +483,7 @@ void start_playback_loop(ComObj *b, uint32_t from, bool loop) {
     p.channels = (int32_t)b->nchannels;
     p.bits = (int32_t)b->bits;
     p.loop = loop ? 1 : 0;
-    p.volume = b->volume;
+    p.volume = heard_volume(b);
     p.pan = b->pan;
     p.start_offset = from;
     announce_once(b, from);
@@ -751,6 +757,15 @@ void Buffer_Play(X86 *c) {
         com_ret(c, DSERR_INVALIDPARAM);
         return;
     }
+    // A buffer that is playing goes on from where it is; Play again does not restart it.
+    // Only the looping may change on the way.
+    if (!b->is_primary_buffer && b->playing && b->channel >= 0 && host_audio_is_playing(b->channel)) {
+        if (b->looping == ((flags & DSBPLAY_LOOPING) != 0)) {
+            com_ret(c, DS_OK);
+            return;
+        }
+        b->play_cursor = live_position(b);
+    }
     b->looping = (flags & DSBPLAY_LOOPING) != 0;
     if (b->is_primary_buffer) {
         // Playing the primary buffer only keeps the mixer running; there is no
@@ -831,7 +846,7 @@ void Buffer_SetVolume(X86 *c) {
     }
     b->volume = v;
     if (b->channel >= 0)
-        host_audio_set_volume(b->channel, v);
+        host_audio_set_volume(b->channel, heard_volume(b));
     com_ret(c, DS_OK);
 }
 
@@ -899,7 +914,17 @@ void Buffer_Unlock(X86 *c) {
     // already playing has to hear it. How depends on what the guest is doing:
     // writing into a ring it is looping is a stream and is fed by appending,
     // anything else is re-submitted.
-    uint32_t off = b->lock_off, len = b->lock_len;
+    // (this, pvAudioPtr1, dwAudioBytes1, pvAudioPtr2, dwAudioBytes2): only what the guest says it wrote counts.
+    // The second part is what wrapped, so on its own it lies at the start of the buffer.
+    uint32_t off = b->lock_off, len = 0;
+    {
+        const uint32_t before_end = b->buf_bytes > off ? b->buf_bytes - off : 0;
+        const uint32_t part1 = std::min(b->lock_len, before_end), part2 = b->lock_len - part1;
+        const uint32_t n1 = std::min(arg(c, 2), part1), n2 = std::min(arg(c, 4), part2);
+        if (n2 && !n1)
+            off = 0;
+        len = n1 && n2 ? part1 + n2 : n1 + n2;
+    }
     b->lock_off = b->lock_len = 0;
     // The guest has just written: its own ring's gaps now, every guarded
     // block about once a second (thread stacks, the other rings).
@@ -989,7 +1014,7 @@ void Buffer_Unlock(X86 *c) {
                b->id, off, len, second ? " wrapping" : "", (int)b->playing, (int)b->looping,
                b->channel, (double)peak);
     }
-    if (!b->playing || b->channel < 0 || !b->buf_bytes) {
+    if (!len || !b->playing || b->channel < 0 || !b->buf_bytes) { // nothing written: nothing to hear
         com_ret(c, DS_OK);
         return;
     }
@@ -1123,7 +1148,7 @@ const ComMethod g_dsbuffer[] = {
 // ===========================================================================
 // IDirectSound3DBuffer - a view on the same buffer object.
 // ===========================================================================
-// DS3DBUFFER is 76 bytes: dwSize, vPosition, vVelocity, dwInsideConeAngle,
+// DS3DBUFFER is 64 bytes: dwSize, vPosition, vVelocity, dwInsideConeAngle,
 // dwOutsideConeAngle, vConeOrientation, lConeOutsideVolume, flMinDistance,
 // flMaxDistance, dwMode.
 void B3D_GetAllParameters(X86 *c) {
@@ -1134,7 +1159,7 @@ void B3D_GetAllParameters(X86 *c) {
         return;
     }
     uint32_t size = rd32(out);
-    if (size < 76 || !gm_valid(out, size)) {
+    if (size < 64 || !gm_valid(out, size)) {
         com_ret(c, DSERR_INVALIDPARAM);
         return;
     }
@@ -1145,8 +1170,9 @@ void B3D_GetAllParameters(X86 *c) {
         wrf32(out + 16 + 4u * (uint32_t)i, b->vel3d[i]);
     wr32(out + 28, 360);   // dwInsideConeAngle
     wr32(out + 32, 360);   // dwOutsideConeAngle
-    wrf32(out + 48, 1.0f); // flMinDistance
-    wrf32(out + 52, 1000000000.0f);
+    wrf32(out + 44, 1.0f); // vConeOrientation 0, 0, 1; lConeOutsideVolume at 48 is 0
+    wrf32(out + 52, 1.0f); // flMinDistance
+    wrf32(out + 56, 1000000000.0f);
     com_ret(c, DS_OK);
 }
 
@@ -1204,7 +1230,7 @@ void B3D_SetVelocity(X86 *c) {
 void B3D_SetAllParameters(X86 *c) {
     ComObj *b = this_buffer(c);
     uint32_t in = arg(c, 1);
-    if (!b || !in || !gm_valid(in, 76)) {
+    if (!b || !in || !gm_valid(in, 64)) {
         com_ret(c, DSERR_INVALIDPARAM);
         return;
     }
@@ -1317,13 +1343,13 @@ void L3D_SetVelocity(X86 *c) {
 void L3D_GetAllParameters(X86 *c) {
     uint32_t out = arg(c, 1);
     // DS3DLISTENER: dwSize, vPosition, vVelocity, vOrientFront, vOrientTop,
-    // flDistanceFactor, flRolloffFactor, flDopplerFactor = 68 bytes.
+    // flDistanceFactor, flRolloffFactor, flDopplerFactor = 64 bytes.
     if (!out || !gm_valid(out, 4)) {
         com_ret(c, DSERR_INVALIDPARAM);
         return;
     }
     uint32_t size = rd32(out);
-    if (size < 68 || !gm_valid(out, size)) {
+    if (size < 64 || !gm_valid(out, size)) {
         com_ret(c, DSERR_INVALIDPARAM);
         return;
     }
@@ -1702,11 +1728,37 @@ static ComObj *dsound_create() {
     return com_new(K_DSOUND);
 }
 
+// (callback, context): the primary driver, then the one device behind it. The callback is
+// BOOL (GUID *, description, module, context) and stops the enumeration with FALSE.
+static void DirectSoundEnumerateA(X86 *c) {
+    const uint32_t fn = arg(c, 0), context = arg(c, 1);
+    static const char primary[] = "Primary Sound Driver", device[] = "Speakers", module[] = "dsound.vxd";
+    const uint32_t m = fn ? heap_alloc(96, true, 16) : 0;
+    if (!m) {
+        set_eax(c, 0x80070057u);
+        return;
+    }
+    memset(gm_ptr(m), 0, 96);
+    wr32(m, 0x44525041u); // any GUID: DirectSoundCreate takes every device to be the default one
+    memcpy(gm_ptr(m + 16), primary, sizeof primary);
+    memcpy(gm_ptr(m + 48), device, sizeof device);
+    memcpy(gm_ptr(m + 72), module, sizeof module);
+    const uint32_t first[4] = {0, m + 16, m + 80 + 15, context}, second[4] = {m, m + 48, m + 72, context};
+    if (guest_call(c, fn, first, 4))
+        guest_call(c, fn, second, 4);
+    heap_free(m);
+    set_eax(c, 0);
+}
+
 const ImportShim g_dsound_exports[] = {
     {"DSOUND.dll", "ord1", 3, DirectSoundCreate},
     {"DSOUND.dll", "DirectSoundCreate", 3, DirectSoundCreate},
+    {"DSOUND.dll", "ord2", 2, DirectSoundEnumerateA},
+    {"DSOUND.dll", "DirectSoundEnumerateA", 2, DirectSoundEnumerateA},
 };
 
+// The listener belongs to the primary buffer on Windows, which answers E_NOINTERFACE here on purpose: positions
+// are kept but not applied, and refusing makes Miles mix its 3D sound itself instead of handing it to us.
 // A DirectSound object also answers to IDirectSound3DListener, and a buffer to
 // IDirectSound3DBuffer and IDirectSoundNotify. Both are the same host object
 // seen through another interface, which the view table already handles.
@@ -1721,6 +1773,16 @@ ComObj *dsbuffer_qi(ComObj *self, ComIface want) {
     return nullptr;
 }
 
+void dsbuffer_destroy(ComObj *b);
+} // namespace
+// The program went to the background or came back: buffers without the global focus fall silent there, and go
+// on playing meanwhile.
+extern "C" void dsound_focus_changed(void) {
+    for (uint32_t id = 1, n = com_object_count(); id <= n; ++id)
+        if (ComObj *b = com_get(id); b && b->kind == K_DSBUFFER && b->channel >= 0)
+            host_audio_set_volume(b->channel, heard_volume(b));
+}
+namespace {
 void dsbuffer_destroy(ComObj *b) {
     for (size_t i = 0; i < notifies().size(); ++i) {
         if (notifies()[i].obj_id != b->id)

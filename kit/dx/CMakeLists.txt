@@ -2,7 +2,7 @@ set(POP_DX_SOURCES
   com.cpp dx.cpp host_api.cpp display_stubs.cpp ddraw.cpp d3d.cpp d3d11.cpp dxgi.cpp d3dcompiler.cpp
   d3dx10.cpp dsound.cpp dshow.cpp mp3_source.cpp dinput.cpp dinput_joystick.cpp xinput.cpp qmixer.cpp
   mss32.cpp redbook.cpp avi.cpp waveout.cpp fmod.cpp soundlib.cpp galaxy_stub.cpp riff.cpp bink.cpp video_frame.cpp mf_media.cpp
-  mf.cpp timed_player.cpp weanetr.cpp d3d9.cpp d3d9_raster.cpp d3d9_shader.cpp d3d9_shadergen.cpp host_d9_default.cpp
+  mf.cpp timed_player.cpp weanetr.cpp d3d9.cpp d3d9_raster.cpp d3d9_shader.cpp d3d9_asm.cpp d3d9_ffp.cpp d3d9_shadergen.cpp host_d9_default.cpp
   d3dx9.cpp)
 
 add_library(recomp_dx OBJECT ${POP_DX_SOURCES})
@@ -60,6 +60,12 @@ pop_optimize(dx_tests 1)
 pop_test_binary(dx_tests)
 add_test(NAME dx_tests COMMAND dx_tests WORKING_DIRECTORY ${POP_ROOT})
 set_tests_properties(dx_tests PROPERTIES LABELS nogame)
+
+add_executable(d3d9_asm_tests tests/d3d9_asm_tests.cpp d3d9_asm.cpp d3d9_ffp.cpp d3d9_shader.cpp d3d9_shadergen.cpp)
+target_compile_options(d3d9_asm_tests PRIVATE ${POP_WARN_HOST})
+pop_test_binary(d3d9_asm_tests)
+add_test(NAME d3d9_asm_tests COMMAND d3d9_asm_tests WORKING_DIRECTORY ${POP_ROOT})
+set_tests_properties(d3d9_asm_tests PROPERTIES LABELS nogame)
 
 add_executable(d3d9_tests tests/d3d9_tests.cpp
   ${POP_ROOT}/runtime/tests/stub_recomp_call.cpp)

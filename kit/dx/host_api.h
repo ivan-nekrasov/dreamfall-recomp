@@ -131,6 +131,10 @@ void host_d3d_discard(void);
 // IDirect3DDevice9::SetGammaRamp: D3DGAMMARAMP's 3 x 256 16-bit entries (red, green, blue), or
 // null to reset. The presenter applies it to the game's frame (host/compositor.cpp).
 void host_set_gamma_ramp(const uint16_t *ramp);
+// Direct3D 9's hardware cursor: an RGBA image and its hot spot, sized in pixels of a display mode
+// `mode_w` wide, and whether the game shows it. Any thread; the window's thread applies it.
+void host_cursor_image(const uint8_t *rgba, int w, int h, int hot_x, int hot_y, int mode_w);
+void host_cursor_show(int on);
 
 // The guest is about to read or write `surface` with the CPU, or present it.
 // If it is the device's render target and the device has drawn into it since
@@ -281,6 +285,9 @@ uint32_t host_audio_voice_remaining_bytes(int32_t channel);
 void host_audio_stop(int32_t channel);
 void host_audio_set_volume(int32_t channel, int32_t volume);
 void host_audio_set_pan(int32_t channel, int32_t pan);
+void host_audio_hold(int32_t channel, int32_t held); // pause one channel where it is
+void dsound_focus_changed(void); // dsound.cpp, after host_set_app_active
+void host_audio_release(int32_t channel);           // forget its rate, volume, pan and hold
 void host_audio_set_frequency(int32_t channel, uint32_t hz);
 // Bytes the host has consumed on this channel, for GetCurrentPosition. A host
 // that does not track playback returns 0, which reports the start of the
@@ -345,6 +352,7 @@ int host_audio_set_output(uint32_t mode, uint32_t flags);
 void host_audio_get_output(uint32_t *mode, uint32_t *flags);
 /* Axis and button order for the DirectInput device (RECOMP_CONTROLS_NATIVE_*).
  * Weak defaults: the spec order. */
+const char *host_pad_native_name(void); // the product name DirectInput reports
 const char *host_pad_native_axes(void);
 const char *host_pad_native_buttons(void);
 

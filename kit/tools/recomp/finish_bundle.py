@@ -83,6 +83,10 @@ def main():
     if core.is_dir():
         subprocess.run([sys.executable, str(ROOT / "tools/recomp/build_core.py"), "--source", str(core),
                         "--dest", str(resources / "mods/core"), "--cc", args.cc], check=True, cwd=ROOT)
+    # A game may draw its icon from the player's own files: tools/make_icon.py <original> <out.icns>.
+    icon, original = args.game_dir / "tools/make_icon.py", args.game_dir / "original"
+    if icon.is_file() and original.is_dir():
+        subprocess.run([sys.executable, str(icon), str(original), str(resources / "AppIcon.icns")], check=True)
     if (args.pack / "manifest.json").is_file():
         subprocess.run([sys.executable, str(ROOT / "tools/recomp/package_texture_pack.py"),
                         str(args.pack), str(resources / "texture-pack")], check=True, cwd=ROOT)

@@ -23,18 +23,21 @@
 #include <string>
 
 struct D9VSParams {
-    float halfpix[4];     // added to xy, times w: D3D's half-pixel offset in clip space
+    float halfpix[4];     // xy: D3D's half-pixel offset in clip space; z: D3DRS_DEPTHBIAS; all times w. w: fog from w
     float ascale[16][4];  // per input register: undoes Metal's normalization of integer formats
     int32_t bconst[4][4]; // packed Boolean registers, matching uniform-buffer alignment
+    float clip[4];        // user clip plane 0 in clip space, for a program made with `clip` (Metal only)
 };
 struct D9PSParams {
     float alpha_ref;    // 0..1
     int32_t alpha_func; // D3DCMPFUNC; 8 (always) means no test
     int32_t fog_mode;   // 0 off, 1 vertex factor, 2 linear, 3 exp, 4 exp2
-    int32_t pad0;
+    int32_t range;      // a floating-point target standing for an 8-bit one (Metal only): 1 clamp what is read and
+                        // written to 0..1 as the 8-bit one would, 2 keep what is brighter than white
     float fog_color[4];
     float fog_start, fog_end, fog_density, pad1;
     int32_t bconst[4][4];
+    float bump[8][4]; // per stage: D3DTSS_BUMPENVMAT00, 01, 10, 11 (Metal only)
 };
 
 namespace d9msl {
@@ -56,9 +59,11 @@ struct PixelVariant {
 };
 
 // False, with the reason, for a program the translator does not handle.
-bool vertex_source(const d9sh::Program &p, std::string *out, std::string *why);
+bool vertex_source(const d9sh::Program &p, std::string *out, std::string *why, bool clip = false);
+// `soft`: the alpha test is made for every sample of a multisampled target instead of once a pixel, so that what it cuts
+// out of a texture is antialiased like the edge of a triangle. The colour is still computed once, amid what is left.
 bool pixel_source(const d9sh::Program &p, const PixelVariant &v, std::string *out,
-                  std::string *why);
+                  std::string *why, bool soft = false);
 
 // The stages a pixel shader samples, for the host's texture binding.
 uint32_t pixel_sampler_mask(const d9sh::Program &p);

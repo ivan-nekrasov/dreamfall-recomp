@@ -112,6 +112,12 @@ extern "C" void host_d9_draw(const HostD9Draw *d) {
     ++draws;
 }
 
+static float cleared_z = -1;
+extern "C" void host_d9_clear(const HostD9Target *, const int32_t *, uint32_t, const int32_t *, uint32_t, uint32_t, float z,
+                              uint32_t) {
+    cleared_z = z;
+}
+
 struct VolumeUpload {
     uint32_t id, slice, level, pitch;
     std::vector<uint8_t> data;
@@ -650,6 +656,20 @@ static void test_dxt1_alpha_copy(uint32_t dev) {
     const uint32_t tex = rd32(texp), dxt = rd32(dxtp);
     auto want_clear = [](uint32_t x) { return x < 4 || (x >= 8 && x < 10); };
     CHECK(call_method(tex, 19, {0, lr, 0, 0}) == 0); // LockRect
+    {
+        // pRect moves pBits to its corner: by pixels, and by blocks in a compressed texture.
+        const uint32_t whole = rd32(lr + 4), rect = sc(0x700);
+        CHECK(call_method(tex, 20, {0}) == 0);
+        const uint32_t corner[] = {3, 2, 5, 4};
+        memcpy(gm_ptr(rect), corner, sizeof corner);
+        CHECK(call_method(tex, 19, {0, lr, rect, 0}) == 0);
+        CHECK(rd32(lr + 4) == whole + 2 * rd32(lr) + 3 * 4);
+        CHECK(call_method(tex, 20, {0}) == 0);
+        const uint32_t outside[] = {3, 2, 13, 4};
+        memcpy(gm_ptr(rect), outside, sizeof outside);
+        CHECK(call_method(tex, 19, {0, lr, rect, 0}) != 0);
+        CHECK(call_method(tex, 19, {0, lr, 0, 0}) == 0);
+    }
     const uint32_t pitch = rd32(lr), bits = rd32(lr + 4);
     for (uint32_t y = 0; y < 4; ++y)
         for (uint32_t x = 0; x < 12; ++x)
@@ -888,14 +908,14 @@ static void test_effect_booleans(uint32_t dev) {
     CHECK(call_method(dev, 87, {declaration}) == 0);
     auto saved_vs = std::move(pl.vs);
     CHECK(call_method(dev, 83, {4, 1, sc(0x400), 12}) == 0);
-    CHECK(rejected_draws == 3 && draws == 2 && rejected.admission.reason == 1);
-    CHECK(rejected.admission.serial == ++serial && rejected.admission.api == 83);
+    CHECK(rejected_draws == 2 && draws == 3); // no vertex shader: the fixed-function pipeline draws it
+    CHECK(captured.admission.serial == ++serial && captured.admission.api == 83);
     pl.vs = std::move(saved_vs);
     CHECK(call_method(dev, 83, {4, 1, 0xfffffff0u, 12}) == 0);
-    CHECK(rejected_draws == 4 && rejected.admission.reason == 4);
+    CHECK(rejected_draws == 3 && rejected.admission.reason == 4);
     CHECK(rejected.admission.serial == ++serial);
     CHECK(call_method(dev, 84, {4, 0, 3, 1, 0xfffffff0u, 101, sc(0x400), 12}) == 0);
-    CHECK(rejected_draws == 5 && draws == 2 && rejected.admission.reason == 4);
+    CHECK(rejected_draws == 4 && draws == 3 && rejected.admission.reason == 4);
     CHECK(rejected.admission.serial == ++serial && rejected.admission.api == 84);
     CHECK(!rejected.inline_vertices && !rejected.inline_indices);
     CHECK(rejected.admission.inline_indices == 0xfffffff0u);
@@ -903,13 +923,24 @@ static void test_effect_booleans(uint32_t dev) {
     CHECK(rejected.admission.resource_identity[0] == 0);
     CHECK(rejected.stream[0].buffer == 0 && rejected.index_buffer == 0);
     CHECK(call_method(dev, 83, {4, 1, sc(0x400), 12}) == 0);
-    CHECK(draws == 3 && captured.admission.reason == 0);
+    CHECK(draws == 4 && captured.admission.reason == 0);
     CHECK(captured.admission.serial == ++serial && captured.admission.api == 83);
     admission_enabled = false;
     CHECK(call_method(dev, 82, {4, 0, 0, 3, 0, 1}) == 0);
-    CHECK(rejected_draws == 5 && draws == 3); // opt-out retains old behavior
+    CHECK(rejected_draws == 4 && draws == 4); // opt-out retains old behavior
     CHECK(call_method(dev, 83, {4, 1, sc(0x400), 12}) == 0);
-    CHECK(draws == 4 && captured.admission.serial == 0);
+    CHECK(draws == 5 && captured.admission.serial == 0);
+    // Clip planes and integer registers are kept, and plane 0 reaches the renderer.
+    const float plane[] = {0.25f, -1, 0, 3};
+    memcpy(gm_ptr(sc(0x500)), plane, sizeof plane);
+    CHECK(call_method(dev, 55, {0, sc(0x500)}) == 0 && call_method(dev, 57, {152, 1}) == 0);
+    CHECK(call_method(dev, 55, {6, sc(0x500)}) != 0);
+    CHECK(call_method(dev, 56, {0, sc(0x520)}) == 0 && !memcmp(gm_ptr(sc(0x520)), plane, sizeof plane));
+    CHECK(call_method(dev, 83, {4, 1, sc(0x400), 12}) == 0);
+    CHECK(captured.clip_planes == 1 && !memcmp(captured.clip_plane, plane, sizeof plane));
+    CHECK(call_method(dev, 57, {152, 0}) == 0);
+    CHECK(call_method(dev, 96, {15, sc(0x500), 1}) == 0 && call_method(dev, 97, {15, sc(0x540), 1}) == 0);
+    CHECK(!memcmp(gm_ptr(sc(0x540)), plane, 16) && call_method(dev, 96, {15, sc(0x500), 2}) != 0);
     call_method(dev, 100, {0, 0, 0, 0});
     call_method(vb, 2);
     call_method(ib, 2);
@@ -917,6 +948,62 @@ static void test_effect_booleans(uint32_t dev) {
     call_method(e, 67);
     call_method(e, 2);
     call_method(declaration, 2);
+}
+
+// D3DXCreateTextureFromFileInMemoryEx: D3DX_SKIP_DDS_MIP_LEVELS(n) in MipFilter leaves the n largest levels out.
+static void test_skip_dds_levels(uint32_t dev) {
+    const uint32_t levels = 4, src = heap_alloc(1024, true), info = sc(0x700), out = sc(0x740);
+    const uint32_t header[32] = {0x20534444, 124, 0x21007, 8, 8, 32, 0, levels, 0, 0, 0, 0, 0, 0, 0, 0,
+                                 0, 0, 0, 32, 0x41, 0, 32, 0xff0000, 0xff00, 0xff, 0xff000000, 0x401008, 0, 0, 0, 0};
+    memcpy(gm_ptr(src), header, sizeof header);
+    uint32_t n = 128;
+    for (uint32_t l = 0; l < levels; ++l)
+        for (uint32_t i = 0; i < (8u >> l) * (8u >> l); ++i, n += 4)
+            wr32(src + n, 0xff000000u + l); // each level in a colour of its own
+    const uint32_t create = tramp("d3dx9_27.dll", "D3DXCreateTextureFromFileInMemoryEx");
+    for (uint32_t skip : {0u, 1u, 2u, 9u}) {
+        const uint32_t want = std::min(skip, levels - 1);
+        CHECK(call_shim(create, {dev, src, n, 0, 0, levels, 0, 0, 1, 0xffffffff, skip << 26 | 5, 0, info, 0, out}) == 0);
+        ComObj *t = rd32(out) ? com_this(rd32(out)) : nullptr;
+        CHECK(t && t->width == 8u >> want && t->height == 8u >> want && t->surfaces.size() == levels - want);
+        CHECK(rd32(info) == 8u >> want && rd32(info + 12) == levels - want);
+        if (!t)
+            continue;
+        CHECK(call_method(rd32(out), 19, {0, sc(0x760), 0, 16}) == 0); // LockRect, read only
+        CHECK(rd32(rd32(sc(0x764))) == 0xff000000u + want);
+        call_method(rd32(out), 20, {0});
+        call_method(rd32(out), 2);
+    }
+    heap_free(src);
+}
+
+// What a draw carries to the renderer, and the display wait a device asks for.
+static void test_draw_payload(uint32_t dev) {
+    const float bias = -0.0005f;
+    uint32_t bits;
+    memcpy(&bits, &bias, 4);
+    memset(gm_ptr(sc(0x1000)), 0, 0x3000);
+    CHECK(call_method(dev, 57, {195 /* D3DRS_DEPTHBIAS */, bits}) == 0);
+    CHECK(call_method(dev, 89, {2}) == 0); // SetFVF: positions, for the fixed-function pipeline
+    const uint32_t before = draws;
+    CHECK(call_method(dev, 83, {4, 117, sc(0x1000), 12}) == 0); // 351 vertices of 12 bytes: 4212, no multiple of 16
+    CHECK(draws == before + 1 && captured.inline_bytes == 4212 && captured.render_state[195] == bits);
+    CHECK(call_method(dev, 57, {195, 0}) == 0);
+
+    for (const auto &[given, kept] : std::initializer_list<std::pair<float, float>>{{-1024, 0}, {0.25f, 0.25f}, {1, 1}, {7, 1}}) {
+        memcpy(&bits, &given, 4);
+        CHECK(call_method(dev, 43, {0, 0, 2, 0, bits, 0}) == 0); // Clear
+        CHECK(cleared_z == kept);
+    }
+
+    uint32_t *const present = (uint32_t *)gm_ptr(sc(0x900));
+    memset(present, 0, 56);
+    present[0] = 640, present[1] = 480, present[2] = 22, present[3] = 1, present[6] = 1, present[7] = 0x20004, present[8] = 1;
+    for (const auto &[interval, waits] : std::initializer_list<std::pair<uint32_t, bool>>{{0x80000000u, false}, {0, true}, {1, true}}) {
+        present[13] = interval;
+        CHECK(call_method(dev, 16, {sc(0x900)}) == 0); // Reset
+        CHECK(com_this(dev)->present_vsync == waits);
+    }
 }
 
 int main() {
@@ -949,7 +1036,7 @@ int main() {
     call_method(dev, 2);
     CHECK(!com_get(bound_id) && !com_get(child_id));
     if (const uint32_t refs_dev = make_device()) // Test157c, on a device of its own (it Resets)
-        test_depth_stencil_refs(refs_dev);
+        test_depth_stencil_refs(refs_dev), test_skip_dds_levels(refs_dev), test_draw_payload(refs_dev);
     printf("d3d9 guest/effect: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

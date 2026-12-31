@@ -19,6 +19,8 @@
 #include "../../../platform/os.h"
 #include "../../../runtime/guest.h"
 #include "../../../runtime/display_seam.h"
+#include "../../../runtime/mods_seam.h"
+#import <MetalFX/MetalFX.h>
 #include "../../d3d_render.h"
 #include "metal_device.h"
 #include "shader_warm_queue.h"
@@ -122,6 +124,9 @@ struct Tex {
     uint32_t generation = 0, revision = 0; // opt-in metadata trace identity
     float scale = 1.0f; // physical pixels per guest pixel: render targets are rendered larger
     bool cube = false, depth = false; // what `texture` is, without asking it
+    id<MTLTexture> enlarged = nil;    // a movie's frame at the size of the screen (video_frame), sampled in its place
+    id<MTLFXSpatialScaler> scaler = nil;
+    bool wide = false; // an 8-bit colour target kept in RGBA16Float (Picture::fine)
     // A multisampled target draws into `msaa` and resolves into `texture`,
     // which is what everything else reads.
     id<MTLTexture> msaa = nil;
@@ -330,6 +335,52 @@ vertex QuadOut quad_vs(uint vid [[vertex_id]], constant QuadIn &q [[buffer(0)]])
 }
 fragment float4 copy_fs(QuadOut i [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
     return t.sample(s, i.uv);
+}
+// The finished frame at the size it is shown: every pixel is the mean of the part of the larger picture it covers,
+// taken in linear light.
+static float3 to_linear(float3 c) { return select(pow((c + 0.055) / 1.055, 2.4), c / 12.92, c <= 0.04045); }
+static float3 to_srgb(float3 c) { return select(1.055 * pow(c, 1.0 / 2.4) - 0.055, c * 12.92, c <= 0.0031308); }
+struct Finish {
+    float2 ratio;   // pixels of the picture for one of the output
+    float headroom; // 0: an sRGB picture; otherwise linear light with highlights up to this many times white
+    float dither;   // the picture is finer than 8 bits: round with a fixed noise, not in steps
+};
+fragment float4 finish_fs(QuadOut i [[stage_in]], texture2d<float> t [[texture(0)]], constant Finish &f [[buffer(0)]]) {
+    const float2 ratio = f.ratio;
+    const float top = f.headroom > 0 ? 16.0 : 1.0;
+    float2 from = floor(i.pos.xy) * ratio, to = from + ratio;
+    int2 last = int2(t.get_width(), t.get_height()) - 1;
+    float3 sum = 0;
+    float weight = 0;
+    for (int y = int(from.y); y < int(ceil(to.y - 1e-3)); ++y)
+        for (int x = int(from.x); x < int(ceil(to.x - 1e-3)); ++x) {
+            float2 part = min(to, float2(x + 1, y + 1)) - max(from, float2(x, y));
+            float w = part.x * part.y;
+            sum += w * to_linear(clamp(t.read(uint2(min(int2(x, y), last))).rgb, 0.0, top));
+            weight += w;
+        }
+    float3 light = sum / weight;
+    if (f.headroom > 0) { // the colours of the 8-bit picture, washed out to white where that is; only brighter there
+        float3 peak = to_srgb(float3(max(light.r, max(light.g, light.b)))); // as the game counts, not in light
+        return float4(min(light, 1.0) * (1.0 + (f.headroom - 1.0) * (1.0 - exp(-max(peak.r - 1.0, 0.0)))), 1.0);
+    }
+    float3 c = to_srgb(light);
+    if (f.dither > 0) { // interleaved gradient noise, half a step either way: an exact 8-bit value stays exact
+        float n = fract(52.9829189 * fract(dot(floor(i.pos.xy), float2(0.06711056, 0.00583715))));
+        c += (n - 0.5) * (0.998 / 255.0);
+    }
+    return float4(c, 1.0);
+}
+// How much of the picture is past white, for a small target: 1 where a sample is.
+fragment float4 past_white_fs(QuadOut i [[stage_in]], texture2d<float> t [[texture(0)]], constant float2 &step [[buffer(0)]]) {
+    constexpr sampler s(filter::nearest);
+    float n = 0;
+    for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < 4; ++x) {
+            float3 c = t.sample(s, i.uv + (float2(x, y) - 1.5) * 0.25 * step).rgb;
+            n += max(c.r, max(c.g, c.b)) > 1.02;
+        }
+    return float4(n / 16);
 }
 fragment float4 clear_fs(QuadOut i [[stage_in]], constant QuadIn &q [[buffer(0)]]) {
     return q.color;
@@ -899,6 +950,8 @@ class Renderer final : public D9Backend {
         (void)vd;
         zero_ = [mtl_ newBufferWithLength:64 options:MTLResourceStorageModeShared];
         memset(zero_.contents, 0, 64);
+        for (int k = 4; k < 8; ++k)
+            ((float *)zero_.contents)[k] = 1.0f;
         const char *trace = recomp_env("D3D9_TRACE");
         if (trace && !strcmp(trace, "1")) {
             capture_mode_ = recomp_env("D3D9_CAPTURE_SESSION") != nullptr;
@@ -964,6 +1017,13 @@ class Renderer final : public D9Backend {
             (d.usage & HOST_D9_USAGE_DEPTH) || t.info.pixel == MTLPixelFormatDepth32Float_Stencil8;
         if (depth)
             t.info.pixel = MTLPixelFormatDepth32Float_Stencil8;
+        if (!scale_chosen_)
+            picture_ = read_picture(), targets_fine_ = picture_.fine;
+        if (targets_fine_ && (d.usage & HOST_D9_USAGE_RENDERTARGET) && !depth && d.kind == HOST_D9_TEX_2D &&
+            (d.format == 21 || d.format == 22) && t.info.pixel == MTLPixelFormatBGRA8Unorm) {
+            t.wide = true;
+            t.info.pixel = MTLPixelFormatRGBA16Float;
+        }
         MTLTextureDescriptor *td = [MTLTextureDescriptor new];
         td.textureType = volume                       ? MTLTextureType3D
                          : d.kind == HOST_D9_TEX_CUBE ? MTLTextureTypeCube
@@ -982,7 +1042,7 @@ class Renderer final : public D9Backend {
             base_rows_ = d.height;
             const float want = wanted_scale();
             if (want > 0)
-                scale_ = want;
+                scale_ = want, picture_scale_ = picture_.scale;
             fprintf(stderr, "d3d9: render targets at %.2fx the game's size\n", scale_);
         }
         if (target && d.kind == HOST_D9_TEX_2D && scale_ != 1.0f) {
@@ -990,9 +1050,9 @@ class Renderer final : public D9Backend {
             NSUInteger limit = 16384;
             while (s > 1.0f && (td.width * s > limit || td.height * s > limit))
                 s -= 0.25f;
-            t.scale = std::max(1.0f, s);
-            td.width = (NSUInteger)std::lround(td.width * t.scale);
-            td.height = (NSUInteger)std::lround(td.height * t.scale);
+            t.scale = std::max(0.25f, s);
+            td.width = std::max<NSUInteger>(1, (NSUInteger)std::lround(td.width * t.scale));
+            td.height = std::max<NSUInteger>(1, (NSUInteger)std::lround(td.height * t.scale));
         }
         uint32_t max_levels = 1;
         for (uint32_t s = (uint32_t)std::max({td.width, td.height, td.depth}); s > 1; s >>= 1)
@@ -1074,6 +1134,53 @@ class Renderer final : public D9Backend {
         textures_.erase(it);
     }
 
+    // A movie's frame was uploaded: MetalFX enlarges it towards the screen's size, keeping edges, before the game
+    // stretches it. The screens inside the game's world play small movies, which are left alone.
+    void video_frame(uint32_t id) override {
+        Tex *t = tex_ptr(id);
+        if (!t || !t->texture)
+            return;
+        const NSUInteger w = t->texture.width, h = t->texture.height;
+        const double by = std::min(3.0, double(base_rows_) / double(h));
+        if (!picture_.movies || w < 480 || by < 1.25 || t->info.pixel != MTLPixelFormatBGRA8Unorm || t->cube ||
+            ![MTLFXSpatialScalerDescriptor supportsDevice:mtl_]) {
+            t->enlarged = nil;
+            t->scaler = nil;
+            return;
+        }
+        const NSUInteger ow = (NSUInteger)std::lround(w * by), oh = (NSUInteger)std::lround(h * by);
+        if (!t->enlarged || t->enlarged.width != ow || t->enlarged.height != oh) {
+            MTLFXSpatialScalerDescriptor *sd = [MTLFXSpatialScalerDescriptor new];
+            sd.inputWidth = w, sd.inputHeight = h, sd.outputWidth = ow, sd.outputHeight = oh;
+            sd.colorTextureFormat = sd.outputTextureFormat = MTLPixelFormatBGRA8Unorm;
+            sd.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
+            t->scaler = [sd newSpatialScalerWithDevice:mtl_];
+            t->enlarged = nil;
+            if (!t->scaler || (t->texture.usage & t->scaler.colorTextureUsage) != t->scaler.colorTextureUsage)
+                return;
+            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                         width:ow
+                                                                                        height:oh
+                                                                                     mipmapped:NO];
+            td.usage = t->scaler.outputTextureUsage | MTLTextureUsageShaderRead;
+            td.storageMode = MTLStorageModePrivate;
+            t->enlarged = [mtl_ newTextureWithDescriptor:td];
+            note_alloc(AS_TEXTURE, t->enlarged, ow, oh, 1, t->desc.format);
+            fprintf(stderr, "d3d9 metal: movie %lux%lu enlarged to %lux%lu by MetalFX\n", (unsigned long)w, (unsigned long)h,
+                    (unsigned long)ow, (unsigned long)oh);
+        }
+        if (!t->enlarged)
+            return;
+        end_pass();
+        begin_frame();
+        t->scaler.colorTexture = t->texture;
+        t->scaler.outputTexture = t->enlarged;
+        t->scaler.inputContentWidth = w;
+        t->scaler.inputContentHeight = h;
+        [t->scaler encodeToCommandBuffer:cmd_];
+        t->used = serial_;
+    }
+
     void upload(uint32_t id, uint32_t face, uint32_t level, const uint8_t *bytes,
                 uint32_t pitch) override {
         auto it = textures_.find(id);
@@ -1122,6 +1229,29 @@ class Renderer final : public D9Backend {
             return;
         }
         MTLRegion region = MTLRegionMake2D(0, 0, w, h);
+        if (t.wide) { // BGRA8 to RGBA16Float, stretched when the target is scaled
+            convert(t.info.conv, bytes, w, h, pitch, scratch_);
+            const uint32_t pw = std::max<uint32_t>((uint32_t)t.texture.width >> level, 1),
+                           ph = std::max<uint32_t>((uint32_t)t.texture.height >> level, 1);
+            std::vector<__fp16> half((size_t)pw * ph * 4);
+            for (uint32_t y = 0; y < ph; ++y)
+                for (uint32_t x = 0; x < pw; ++x) {
+                    const uint32_t sx = std::min<uint32_t>(w - 1, (uint32_t)(x * (uint64_t)w / pw)),
+                                   sy = std::min<uint32_t>(h - 1, (uint32_t)(y * (uint64_t)h / ph));
+                    const uint8_t *src = t.info.conv == Conv::Direct ? bytes + (size_t)sy * pitch + sx * 4
+                                                                     : &scratch_[((size_t)sy * w + sx) * 4];
+                    __fp16 *dst = &half[((size_t)y * pw + x) * 4];
+                    for (int c = 0; c < 4; ++c)
+                        dst[c] = (__fp16)(src[c == 0 ? 2 : c == 2 ? 0 : c] / 255.0f);
+                }
+            [t.texture replaceRegion:MTLRegionMake2D(0, 0, pw, ph)
+                         mipmapLevel:level
+                               slice:face
+                           withBytes:half.data()
+                         bytesPerRow:pw * 8
+                       bytesPerImage:0];
+            return;
+        }
         if (t.scale != 1.0f) {
             // The game wrote a scaled target: stretch its pixels to the target's size.
             std::vector<uint8_t> packed;
@@ -1204,6 +1334,26 @@ class Renderer final : public D9Backend {
                           slice:0];
             return true;
         }
+        if (t.wide) {
+            const uint32_t w = std::max<uint32_t>(t.desc.width >> level, 1), h = std::max<uint32_t>(t.desc.height >> level, 1);
+            std::vector<__fp16> half((size_t)pw * ph * 4);
+            [t.texture getBytes:half.data()
+                    bytesPerRow:pw * 8
+                  bytesPerImage:0
+                     fromRegion:MTLRegionMake2D(0, 0, pw, ph)
+                    mipmapLevel:level
+                          slice:face];
+            for (uint32_t y = 0; y < h; ++y)
+                for (uint32_t x = 0; x < w; ++x) {
+                    const uint32_t sx = std::min(pw - 1, (uint32_t)((x + 0.5) * pw / w)),
+                                   sy = std::min(ph - 1, (uint32_t)((y + 0.5) * ph / h));
+                    const __fp16 *src = &half[((size_t)sy * pw + sx) * 4];
+                    for (int c = 0; c < 4; ++c)
+                        bytes[(size_t)y * pitch + x * 4 + c] =
+                            (uint8_t)std::lround(std::clamp<float>(src[c == 0 ? 2 : c == 2 ? 0 : c], 0.0f, 1.0f) * 255.0f);
+                }
+            return true;
+        }
         if (t.scale == 1.0f) {
             [t.texture getBytes:bytes
                     bytesPerRow:pitch
@@ -1255,7 +1405,9 @@ class Renderer final : public D9Backend {
         const uint32_t ph = std::max<uint32_t>((uint32_t)t.texture.height >> level, 1);
         const uint32_t w = std::max<uint32_t>(t.desc.width >> level, 1);
         const uint32_t h = std::max<uint32_t>(t.desc.height >> level, 1);
-        id<MTLBuffer> buf = [mtl_ newBufferWithLength:(NSUInteger)pw * ph * 4
+        const bool wide = t.wide;
+        const NSUInteger bpp = wide ? 8 : 4;
+        id<MTLBuffer> buf = [mtl_ newBufferWithLength:(NSUInteger)pw * ph * bpp
                                               options:MTLResourceStorageModeShared];
         note_alloc(AS_READBACK, buf, pw, ph, 1, 0);
         if (!buf) {
@@ -1272,13 +1424,29 @@ class Renderer final : public D9Backend {
                           sourceSize:MTLSizeMake(pw, ph, 1)
                             toBuffer:buf
                    destinationOffset:0
-              destinationBytesPerRow:(NSUInteger)pw * 4
-            destinationBytesPerImage:(NSUInteger)pw * ph * 4];
+              destinationBytesPerRow:(NSUInteger)pw * bpp
+            destinationBytesPerImage:(NSUInteger)pw * ph * bpp];
         [blit endEncoding];
         t.used = serial_;
         [cmd_ addCompletedHandler:^(id<MTLCommandBuffer> cb) {
           if (cb.error) {
               deliver(ticket, request, nullptr, 0, 0);
+              return;
+          }
+          if (wide) {
+              const __fp16 *half = (const __fp16 *)buf.contents;
+              std::vector<uint8_t> out((size_t)w * h * 4);
+              for (uint32_t y = 0; y < h; ++y) {
+                  const uint32_t sy = std::min(ph - 1, (uint32_t)((y + 0.5) * ph / h));
+                  for (uint32_t x = 0; x < w; ++x) {
+                      const uint32_t sx = std::min(pw - 1, (uint32_t)((x + 0.5) * pw / w));
+                      const __fp16 *s = &half[((size_t)sy * pw + sx) * 4];
+                      for (int c = 0; c < 4; ++c)
+                          out[((size_t)y * w + x) * 4 + c] = (uint8_t)std::lround(
+                              std::clamp<float>(s[c == 0 ? 2 : c == 2 ? 0 : c], 0.0f, 1.0f) * 255.0f);
+                  }
+              }
+              deliver(ticket, request, out.data(), w, h);
               return;
           }
           const uint8_t *src = (const uint8_t *)buf.contents;
@@ -1423,8 +1591,12 @@ class Renderer final : public D9Backend {
                     variant.cube_mask |= (uint16_t)(1u << s);
             variant.projected_mask = (uint16_t)d.projected_mask;
         }
-        id<MTLFunction> vfn = function(vs_key, vp, variant, false);
-        id<MTLFunction> ffn = function(ps_key, pp, variant, true);
+        const bool clip = d.clip_planes & 1;
+        id<MTLFunction> vfn = function(vs_key, vp, variant, false, clip);
+        // Leaves, grass, fences: cut out by an alpha test, which multisampling does not see.
+        const uint32_t *drs = d.render_state;
+        const bool soft = picture_.leaves && pass_samples_ > 1 && drs[15] && drs[25] != 8 && !drs[27];
+        id<MTLFunction> ffn = function(ps_key, pp, variant, true, soft);
         if (!vfn || !ffn) {
             if (tr)
                 tr->result = d9trace::Result::UntranslatedShader;
@@ -1471,7 +1643,7 @@ class Renderer final : public D9Backend {
             for (float &x : a)
                 x = 1.0f;
         uint64_t vkey =
-            mix(mix((uint64_t)d.decl_id << 32 | d.decl_size, vs_key), fnv(d.decl, d.decl_size));
+            mix(mix(d.decl_size, vs_key), fnv(d.decl, d.decl_size)); // by content: a declaration made again is the same
         {
             uint64_t strides = 0;
             for (int i = 0; i < 8; ++i)
@@ -1483,6 +1655,10 @@ class Renderer final : public D9Backend {
         // Pipeline.
         uint64_t key = mix(mix(vs_key, ps_key), variant.key());
         key = mix(key, vkey);
+        if (clip)
+            key = mix(key, 0x636c6970);
+        if (soft)
+            key = mix(key, 0x736f6674);
         MTLPixelFormat cf[4] = {MTLPixelFormatInvalid, MTLPixelFormatInvalid, MTLPixelFormatInvalid,
                                 MTLPixelFormatInvalid};
         for (int i = 0; i < 4; ++i)
@@ -1552,11 +1728,10 @@ class Renderer final : public D9Backend {
         float bias, slope;
         memcpy(&bias, &rs[195], 4);
         memcpy(&slope, &rs[175], 4);
-        // D3D's DEPTHBIAS is in depth units; Metal's in units of the minimum resolvable
-        // difference, which for a float depth buffer is tiny, so scale it up.
-        if (!(bias == es_.bias && slope == es_.slope)) {
-            [enc_ setDepthBias:bias * 16777215.0f slopeScale:slope clamp:0.0f];
-            es_.bias = bias;
+        // D3D's DEPTHBIAS is in depth units. Metal's constant bias depends on the primitive's own depth for a
+        // float buffer, so the vertex program adds it instead (halfpix.z).
+        if (slope != es_.slope) {
+            [enc_ setDepthBias:0.0f slopeScale:slope clamp:0.0f];
             es_.slope = slope;
         }
         const double s = pass_scale_;
@@ -1567,9 +1742,10 @@ class Renderer final : public D9Backend {
             es_.viewport = vpm;
             es_.viewport_valid = true;
         }
-        set_scissor(rs[174] != 0, d.scissor);
+        if (!set_scissor(rs[174] != 0, d.scissor))
+            return;
         if (blend && (rs[19] == 14 || rs[19] == 15 || rs[20] == 14 || rs[20] == 15 ||
-                      rs[207] == 14 || rs[208] == 14)) {
+                      rs[207] == 14 || rs[207] == 15 || rs[208] == 14 || rs[208] == 15)) {
             uint32_t f = rs[193];
             [enc_ setBlendColorRed:((f >> 16) & 255) / 255.0f
                              green:((f >> 8) & 255) / 255.0f
@@ -1585,13 +1761,20 @@ class Renderer final : public D9Backend {
         // Wine does, so an edge never lands exactly on a pixel centre.
         vparams.halfpix[0] = d.viewport[2] ? (63.0f / 64.0f) / d.viewport[2] : 0.0f;
         vparams.halfpix[1] = d.viewport[3] ? -(63.0f / 64.0f) / d.viewport[3] : 0.0f;
+        const float depth_span = d.depth_range[1] - d.depth_range[0];
+        vparams.halfpix[2] = depth_span != 0.0f ? bias / depth_span : bias;
+        vparams.halfpix[3] = d.fog_from_w ? 1.0f : 0.0f;
+        memcpy(vparams.clip, d.clip_plane, sizeof vparams.clip);
         memcpy(vparams.ascale, ascale, sizeof ascale);
         [enc_ setVertexBytes:&vparams length:sizeof vparams atIndex:17];
         set_constants(true, d.vconst, d.vconst_count, vp);
         D9PSParams pparams{};
         memcpy(pparams.bconst, d.pbool, sizeof pparams.bconst);
+        memcpy(pparams.bump, d.bump, sizeof pparams.bump);
         pparams.alpha_func = rs[15] ? (int32_t)rs[25] : 8;
         pparams.alpha_ref = (rs[24] & 0xff) / 255.0f;
+        // Only the frame itself goes past white: the game's glow and reflections are made for what 8 bits hold.
+        pparams.range = !pass_wide_ ? 0 : hdr_frame_ && d.target.color[0].id == last_presented_ ? 2 : 1;
         if (rs[28]) {
             uint32_t table = rs[35];
             pparams.fog_mode = table == 3 ? 2 : table == 1 ? 3 : table == 2 ? 4 : 1;
@@ -1656,7 +1839,7 @@ class Renderer final : public D9Backend {
                 }
             if (tex)
                 t->used = serial_;
-            id<MTLTexture> use = tex     ? tex
+            id<MTLTexture> use = tex     ? (t->enlarged && picture_.movies ? t->enlarged : tex)
                                  : depth ? placeholder_depth()
                                          : placeholder(cube, volume);
             if (use != es_.texture[s]) {
@@ -1774,8 +1957,12 @@ class Renderer final : public D9Backend {
             *count = 1;
             return 1;
         }
-        if (!fold(q))
+        if (!fold(q)) {
+            // A caller that waits before Present would wait for ever for work nobody has sent.
+            if (cmd_ && q.slots.back().serial == serial_ && query_ == 0)
+                flush();
             return 0; // its frame has not finished on the GPU
+        }
         *count = (uint32_t)std::min<uint64_t>(q.counted, 0xffffffffu);
         if (trace_)
             if (auto *e = trace_->event("query_result", trace_context(), {id}))
@@ -2465,11 +2652,24 @@ class Renderer final : public D9Backend {
             }
             return;
         }
-        Tex &t = it->second;
-        base_rows_ = t.desc.height;
+        base_rows_ = it->second.desc.height;
+        const uint32_t every = host_dump_every();
+        bool hdr = hdr_frame_ > 0;
+        if (hdr) {
+            measure_past_white(it->second);
+            hdr = finish(it->second, shown_hdr_, finish_hdr_pipeline_, 1.0f + (hdr_frame_ - 1.0f) * hdr_share_);
+        }
+        // An HDR frame has no ordinary copy: read_presented makes one of it when somebody asks.
+        const bool ordinary = !hdr || every || burst_left_ || probing();
+        Tex &t = !ordinary                                                      ? shown_hdr_
+                 : finish(it->second, shown_, finish_pipeline_, 0.0f) ? shown_
+                                                                                : it->second;
         w = (uint32_t)t.texture.width;
         h = (uint32_t)t.texture.height;
-        keep_presented(t, w, h);
+        if (ordinary)
+            keep_presented(t, w, h);
+        else
+            keep_hdr(w, h);
         flush();
         uint64_t trace_frame = trace_ ? trace_->current_frame_number() : 0;
         uint64_t present_wall_us = os_wall_time_us();
@@ -2517,16 +2717,16 @@ class Renderer final : public D9Backend {
         }
         if (probing())
             probe_dump();
-        uint32_t every = host_dump_every();
         if (every && ((presents_ + 1) % every) == 0)
             dump(t, w, h);
-        if (!t.imported)
-            t.imported = device_->import_texture(t.texture);
+        Tex &staged = hdr ? shown_hdr_ : t;
+        if (!staged.imported)
+            staged.imported = device_->import_texture(staged.texture);
         g_host_hdr_scene_mask.store(hdr_mask_frame_, std::memory_order_relaxed); // Test86
         hdr_mask_frame_ = false;
-        if (t.info.pixel == MTLPixelFormatBGRA8Unorm) {
+        if (hdr || t.info.pixel == MTLPixelFormatBGRA8Unorm) {
             gpu::CommandBuffer cb = device_->begin();
-            if (host_present_stage_texture(t.imported, (int)w, (int)h, (int)guest_w, (int)guest_h,
+            if (host_present_stage_texture(staged.imported, (int)w, (int)h, (int)guest_w, (int)guest_h,
                                            cb, capture_marker.enabled ? &capture_marker : nullptr))
                 host_present_track_command(cb);
             device_->commit(cb);
@@ -2535,10 +2735,169 @@ class Renderer final : public D9Backend {
         g_host_game_gpu_frames.fetch_add(1, std::memory_order_relaxed);
         if (presents_ % 300 == 1)
             report();
+        if (hdr_frame_ && presents_ % 300 == 1 && recomp_env("D3D9_STATS"))
+            report_highlights();
+        picture_ = read_picture();
+        hdr_frame_ = targets_fine_ ? g_host_hdr_headroom.load(std::memory_order_relaxed) : 0.0f;
+        static const char *const force = recomp_env("HDR_FORCE"); // for runs without a display: the headroom
+        if (force && targets_fine_)
+            hdr_frame_ = (float)atof(force);
         follow_drawable();
         last_presented_ = backbuffer;
         last_w_ = w;
         last_h_ = h;
+    }
+
+    // The game's picture settings (mods/core/picture): read once a frame.
+    struct Picture {
+        bool improved = true; // a build without the settings filters as the host's own setting says
+        bool leaves = false;
+        float scale = 1.0f; // on top of what the drawable asks for
+        bool movies = false; // enlarge movies with MetalFX
+        bool fine = false;  // colour targets in 16-bit floating point
+    };
+    static Picture read_picture() {
+        static const float scales[] = {0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f};
+        Picture p;
+        p.improved = mods_core_setting("improved", 1) != 0;
+        if (!mods_core_setting("improved", 0))
+            return p;
+        p.movies = mods_core_setting("movies", 0) != 0;
+        p.fine = mods_core_setting("fine_colour", 0) != 0;
+        p.leaves = mods_core_setting("leaf_edges", 0) != 0;
+        p.scale = scales[std::clamp<int64_t>(mods_core_setting("render_scale", 2), 0, 5)];
+        return p;
+    }
+    // A flame may shine; a sky or a bank of fog that is all past white would only glare. The share of the picture that is
+    // sets how much of the headroom is used, and follows it slowly (hdr_share_).
+    void measure_past_white(Tex &from) {
+        constexpr NSUInteger W = 64, H = 40;
+        if (past_white_ && past_white_used_ && past_white_used_ <= completed_.load()) {
+            uint8_t px[W * H * 4];
+            [past_white_ getBytes:px bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+            uint64_t sum = 0;
+            for (size_t i = 0; i < W * H; ++i)
+                sum += px[i * 4];
+            const float area = sum / (255.0f * W * H), x = std::clamp((area - 0.01f) / 0.14f, 0.0f, 1.0f);
+            hdr_share_wanted_ = 1.0f - 0.85f * x * x * (3.0f - 2.0f * x); // full up to 1% of the picture, 15% from 15% on
+            past_white_used_ = 0;
+        }
+        const double now = os_monotonic_ns() / 1e9, dt = std::clamp(now - past_white_time_, 0.0, 0.1);
+        past_white_time_ = now;
+        hdr_share_ += (hdr_share_wanted_ - hdr_share_) * (float)(1.0 - std::exp(-dt / 0.6));
+        if (past_white_used_)
+            return; // the last one is still on its way
+        if (!past_white_) {
+            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                         width:W
+                                                                                        height:H
+                                                                                     mipmapped:NO];
+            td.usage = MTLTextureUsageRenderTarget;
+            td.storageMode = MTLStorageModeShared;
+            past_white_ = [mtl_ newTextureWithDescriptor:td];
+            MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+            pd.vertexFunction = [utility_ newFunctionWithName:@"quad_vs"];
+            pd.fragmentFunction = [utility_ newFunctionWithName:@"past_white_fs"];
+            pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+            past_white_pipeline_ = [mtl_ newRenderPipelineStateWithDescriptor:pd error:nil];
+        }
+        if (!past_white_ || !past_white_pipeline_)
+            return;
+        begin_frame();
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = past_white_;
+        rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc = [cmd_ renderCommandEncoderWithDescriptor:rp];
+        QuadIn q{};
+        q.rect[0] = -1.0f, q.rect[1] = 1.0f, q.rect[2] = 1.0f, q.rect[3] = -1.0f;
+        q.uv[2] = q.uv[3] = 1.0f;
+        const float step[2] = {1.0f / W, 1.0f / H};
+        [enc setRenderPipelineState:past_white_pipeline_];
+        [enc setVertexBytes:&q length:sizeof q atIndex:0];
+        [enc setFragmentBytes:step length:sizeof step atIndex:0];
+        [enc setFragmentTexture:from.texture atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        [enc endEncoding];
+        from.used = serial_;
+        past_white_used_ = serial_;
+    }
+
+    // RECOMP_D3D9_STATS: how much of the HDR picture is brighter than white.
+    void report_highlights() {
+        if (!shown_hdr_.texture)
+            return;
+        settle(serial_);
+        const size_t w = shown_hdr_.texture.width, h = shown_hdr_.texture.height;
+        std::vector<__fp16> px(w * h * 4);
+        [shown_hdr_.texture getBytes:px.data() bytesPerRow:w * 8 fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+        if (const char *dir = recomp_env("HDR_DUMP")) { // the picture itself: RGBA half floats, linear light
+            char path[1024];
+            snprintf(path, sizeof path, "%s/hdr_%06llu_%zux%zu.half", dir, (unsigned long long)presents_, w, h);
+            if (FILE *f = fopen(path, "wb")) {
+                fwrite(px.data(), 8, w * h, f);
+                fclose(f);
+            }
+        }
+        size_t over = 0;
+        float peak = 0;
+        for (size_t i = 0; i < w * h; ++i) {
+            const float m = std::max({float(px[i * 4]), float(px[i * 4 + 1]), float(px[i * 4 + 2])});
+            over += m > 1.001f;
+            peak = std::max(peak, m);
+        }
+        fprintf(stderr, "d3d9 metal: %.2f%% of the picture is brighter than white, up to %.2f times; %.0f%% of the headroom in use\n",
+                100.0 * over / (w * h), peak, 100.0 * hdr_share_);
+    }
+    // The game's finished picture at the size it is shown, in `to`: averaged down when it was drawn larger, rounded to
+    // 8 bits or, with a headroom, in linear light for an HDR display. False: `from` can be shown as it is.
+    bool finish(Tex &from, Tex &to, id<MTLRenderPipelineState> __strong &pipeline, float headroom) {
+        const float ratio = std::max(picture_scale_, 1.0f);
+        if ((ratio == 1.0f && !from.wide) || !(from.wide || from.info.pixel == MTLPixelFormatBGRA8Unorm))
+            return false;
+        const MTLPixelFormat format = headroom > 0 ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm;
+        const uint32_t w = (uint32_t)std::lround(from.texture.width / ratio), h = (uint32_t)std::lround(from.texture.height / ratio);
+        if (!to.texture || to.texture.width != w || to.texture.height != h) {
+            if (to.imported)
+                device_->destroy(to.imported);
+            to = Tex{};
+            to.info.pixel = format;
+            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+                                                                                         width:w
+                                                                                        height:h
+                                                                                     mipmapped:NO];
+            td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+            td.storageMode = MTLStorageModeShared;
+            to.texture = [mtl_ newTextureWithDescriptor:td];
+            note_alloc(AS_KEPT, to.texture, w, h, 1, 0);
+        }
+        if (!pipeline) {
+            MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+            pd.vertexFunction = [utility_ newFunctionWithName:@"quad_vs"];
+            pd.fragmentFunction = [utility_ newFunctionWithName:@"finish_fs"];
+            pd.colorAttachments[0].pixelFormat = format;
+            pipeline = [mtl_ newRenderPipelineStateWithDescriptor:pd error:nil];
+        }
+        if (!to.texture || !pipeline)
+            return false;
+        begin_frame();
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = to.texture;
+        rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc = [cmd_ renderCommandEncoderWithDescriptor:rp];
+        QuadIn q{};
+        q.rect[0] = -1.0f, q.rect[1] = 1.0f, q.rect[2] = 1.0f, q.rect[3] = -1.0f;
+        const float params[4] = {float(from.texture.width) / w, float(from.texture.height) / h, headroom, from.wide ? 1.0f : 0.0f};
+        [enc setRenderPipelineState:pipeline];
+        [enc setVertexBytes:&q length:sizeof q atIndex:0];
+        [enc setFragmentBytes:params length:sizeof params atIndex:0];
+        [enc setFragmentTexture:from.texture atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        [enc endEncoding];
+        from.used = serial_;
+        to.used = serial_;
+        return true;
     }
 
     // The frame as presented, copied on the GPU when it was presented: the
@@ -2547,7 +2906,7 @@ class Renderer final : public D9Backend {
         if (t.info.pixel != MTLPixelFormatBGRA8Unorm || !t.texture)
             return;
         std::lock_guard<std::mutex> lock(kept_mutex_);
-        if (!kept_ || kept_.width != w || kept_.height != h) {
+        if (!kept_ || kept_.width != w || kept_.height != h || kept_.pixelFormat != MTLPixelFormatBGRA8Unorm) {
             MTLTextureDescriptor *td =
                 [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                    width:w
@@ -2582,20 +2941,20 @@ class Renderer final : public D9Backend {
             return 0.0f;
         int dw = 0, dh = 0;
         if (!host_present_drawable(&dw, &dh) || dh <= 0)
-            return 0.0f;
+            return picture_.scale;
         int rows = dh;
         if (const char *min = recomp_env("D3D9_MIN_ROWS"))
             rows = std::max(rows, atoi(min));
         float s = std::floor(8.0f * rows / base_rows_ + 0.5f) / 8.0f;
-        return std::max(1.0f, std::min(8.0f, s));
+        return std::max(1.0f, std::min(8.0f, s)) * picture_.scale;
     }
     // Follow the drawable: once a different scale has been wanted for a
     // quarter of a second's worth of frames, every scaled target is made
     // again at the new size, between frames. Their contents are redrawn by
     // the game; a target it only draws now and then shows black once.
     void follow_drawable() {
-        const float want = wanted_scale();
-        if (want <= 0 || std::fabs(want - scale_) < 0.01f) {
+        const float asked = wanted_scale(), want = asked > 0 ? asked : scale_;
+        if (std::fabs(want - scale_) < 0.01f && picture_.fine == targets_fine_) {
             rescale_frames_ = 0;
             return;
         }
@@ -2606,6 +2965,8 @@ class Renderer final : public D9Backend {
         flush();
         wait();
         scale_ = want;
+        picture_scale_ = picture_.scale;
+        targets_fine_ = picture_.fine;
         fitted_depth_.clear();
         g_fitted_depth_entries = 0;
         std::vector<HostD9TextureDesc> again;
@@ -2617,6 +2978,15 @@ class Renderer final : public D9Backend {
         for (const HostD9TextureDesc &d : again)
             define(d);
         fprintf(stderr, "d3d9: render targets now at %.2fx the game's size\n", scale_);
+    }
+
+    // The HDR picture itself is what is kept: it changes only with the next Present, which the reader has yet to make.
+    void keep_hdr(uint32_t w, uint32_t h) {
+        std::lock_guard<std::mutex> lock(kept_mutex_);
+        kept_ = shown_hdr_.texture;
+        kept_cmd_ = cmd_;
+        kept_w_ = w;
+        kept_h_ = h;
     }
 
     bool read_presented(uint8_t *rgb, uint32_t cap, uint32_t *w, uint32_t *h) override {
@@ -2635,6 +3005,25 @@ class Renderer final : public D9Backend {
         if (!rgb || cap < fw * fh * 3)
             return false;
         [cmd waitUntilCompleted];
+        if (kept.pixelFormat == MTLPixelFormatRGBA16Float) { // finish_fs undone: divide by what made it brighter
+            std::vector<__fp16> px((size_t)fw * fh * 4);
+            [kept getBytes:px.data() bytesPerRow:fw * 8 fromRegion:MTLRegionMake2D(0, 0, fw, fh) mipmapLevel:0];
+            static const std::vector<uint8_t> srgb = [] {
+                std::vector<uint8_t> v(4097);
+                for (int i = 0; i <= 4096; ++i) {
+                    const float c = i / 4096.0f;
+                    v[i] = (uint8_t)std::lround(255.0f * (c <= 0.0031308f ? c * 12.92f : 1.055f * std::pow(c, 1 / 2.4f) - 0.055f));
+                }
+                return v;
+            }();
+            for (size_t i = 0; i < (size_t)fw * fh; ++i) {
+                const float r = px[i * 4], g = px[i * 4 + 1], b = px[i * 4 + 2], over = std::max({r, g, b, 1.0f});
+                rgb[i * 3] = srgb[std::clamp((int)(r / over * 4096.0f + 0.5f), 0, 4096)];
+                rgb[i * 3 + 1] = srgb[std::clamp((int)(g / over * 4096.0f + 0.5f), 0, 4096)];
+                rgb[i * 3 + 2] = srgb[std::clamp((int)(b / over * 4096.0f + 0.5f), 0, 4096)];
+            }
+            return true;
+        }
         std::vector<uint8_t> bgra((size_t)fw * fh * 4);
         std::lock_guard<std::mutex> lock(kept_mutex_);
         [kept getBytes:bgra.data()
@@ -2819,6 +3208,7 @@ class Renderer final : public D9Backend {
         [enc_ setFrontFacingWinding:MTLWindingClockwise];
         pass_target_ = t;
         pass_scale_ = textures_[t.color[0].id].scale;
+        pass_wide_ = textures_[t.color[0].id].wide;
         return enc_ != nil;
     }
     void end_pass() {
@@ -3022,7 +3412,8 @@ class Renderer final : public D9Backend {
         wait();
     }
 
-    void set_scissor(bool on, const int32_t sc[4]) {
+    // False when nothing of the target lies in the rectangle: no pixel can pass, and Metal does not take an empty one.
+    bool set_scissor(bool on, const int32_t sc[4]) {
         NSUInteger tw =
             pass_color_[0]
                 ? std::max<NSUInteger>(pass_color_[0].width >> pass_target_.color[0].level, 1)
@@ -3038,30 +3429,31 @@ class Renderer final : public D9Backend {
                     y0 = std::max(0, (int32_t)std::lround(sc[1] * s));
             int32_t x1 = std::min((int32_t)tw, (int32_t)std::lround(sc[2] * s));
             int32_t y1 = std::min((int32_t)th, (int32_t)std::lround(sc[3] * s));
-            if (x1 <= x0 || y1 <= y0) {
-                x0 = y0 = 0;
-                x1 = y1 = 0;
-            }
-            r = {(NSUInteger)x0, (NSUInteger)y0, (NSUInteger)std::max(0, x1 - x0),
-                 (NSUInteger)std::max(0, y1 - y0)};
+            if (x1 <= x0 || y1 <= y0)
+                return false;
+            r = {(NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0), (NSUInteger)(y1 - y0)};
         }
         if (!es_.scissor_valid || memcmp(&r, &es_.scissor, sizeof r) != 0) {
             [enc_ setScissorRect:r];
             es_.scissor = r;
             es_.scissor_valid = true;
         }
+        return true;
     }
 
     // ---- shaders --------------------------------------------------------
+    // `option`: a clip plane for a vertex program, a per-sample alpha test for a pixel program.
     id<MTLFunction> function(uint64_t code_key, const d9sh::Program &p,
-                             const d9msl::PixelVariant &v, bool pixel) {
-        uint64_t key = mix(code_key, pixel ? v.key() + 1 : 0);
+                             const d9msl::PixelVariant &v, bool pixel, bool option = false) {
+        uint64_t key = mix(code_key, pixel ? v.key() + 1 : option ? 0x636c6970 : 0);
+        if (pixel && option)
+            key = mix(key, 0x736f6674);
         auto it = functions_.find(key);
         if (it != functions_.end())
             return it->second;
         std::string src, why;
         bool ok =
-            pixel ? d9msl::pixel_source(p, v, &src, &why) : d9msl::vertex_source(p, &src, &why);
+            pixel ? d9msl::pixel_source(p, v, &src, &why, option) : d9msl::vertex_source(p, &src, &why, option);
         if (const char *dir = recomp_env("D3D9_SHADER_DUMP"); dir && ok) {
             char path[1024];
             snprintf(path, sizeof path, "%s/%016llx.msl", dir, (unsigned long long)key);
@@ -3155,7 +3547,7 @@ class Renderer final : public D9Backend {
             }
             if (!found) {
                 desc.attributes[reg].format = MTLVertexFormatFloat4;
-                desc.attributes[reg].offset = 0;
+                desc.attributes[reg].offset = in.usage == 10 && in.usage_index == 0 ? 16 : 0; // no diffuse is white
                 desc.attributes[reg].bufferIndex = 8;
                 zero = true;
             }
@@ -3168,7 +3560,7 @@ class Renderer final : public D9Backend {
             desc.layouts[s].stepFunction = MTLVertexStepFunctionPerVertex;
         }
         if (zero) {
-            desc.layouts[8].stride = 16;
+            desc.layouts[8].stride = 32;
             desc.layouts[8].stepFunction = MTLVertexStepFunctionConstant;
             desc.layouts[8].stepRate = 0;
         }
@@ -3384,7 +3776,7 @@ class Renderer final : public D9Backend {
         }
     }
     id<MTLSamplerState> sampler(const uint32_t *st) {
-        const int policy = std::clamp(mods_display_filtering(), 0, 4);
+        const int policy = picture_.improved ? std::clamp(mods_display_filtering(), 0, 4) : 0;
         uint64_t key = fnv(st, 14 * sizeof(uint32_t));
         if (policy && world_sampler(st))
             key ^= 0x9e3779b97f4a7c15ull * uint64_t(policy);
@@ -3498,9 +3890,10 @@ class Renderer final : public D9Backend {
             [enc_ setVertexBytes:bytes length:size atIndex:slot];
             return;
         }
+        const uint32_t aligned = (size + 15) & ~15u;
         id<MTLBuffer> b = transient(size);
-        memcpy((uint8_t *)b.contents + transient_used_ - size, bytes, size);
-        [enc_ setVertexBuffer:b offset:transient_used_ - size atIndex:slot];
+        memcpy((uint8_t *)b.contents + transient_used_ - aligned, bytes, size);
+        [enc_ setVertexBuffer:b offset:transient_used_ - aligned atIndex:slot];
     }
     // Space in this frame's upload buffer; returns the buffer, with the space
     // ending at transient_used_.
@@ -3686,6 +4079,7 @@ class Renderer final : public D9Backend {
     int pass_slot_ = -1;
     HostD9Target pass_target_{};
     float pass_scale_ = 1.0f;
+    bool pass_wide_ = false;
     uint32_t pass_samples_ = 1; // sample count of the open pass's attachments
     bool pass_fitted_depth_ = false;
     // Test155 allocation watch (see note_alloc / alloc_watch).
@@ -3693,11 +4087,23 @@ class Renderer final : public D9Backend {
     uint64_t alloc_base_ = 0, alloc_lines_ = 0, alloc_big_ = 0;
     double alloc_t0_ = 0;
     bool scale_chosen_ = false;
+    Picture picture_;             // as the settings are now
+    float picture_scale_ = 1.0f;  // the part of scale_ that finish() takes back
+    Tex shown_;
+    Tex shown_hdr_;
+    id<MTLRenderPipelineState> finish_pipeline_ = nil, finish_hdr_pipeline_ = nil;
+    id<MTLTexture> past_white_ = nil;
+    id<MTLRenderPipelineState> past_white_pipeline_ = nil;
+    uint64_t past_white_used_ = 0;
+    double past_white_time_ = 0;
+    float hdr_share_ = 0.15f, hdr_share_wanted_ = 0.15f;
+    bool targets_fine_ = false; // what the targets were made for
+    float hdr_frame_ = 0.0f;    // the display's headroom for this frame, 0 without HDR
     uint32_t base_rows_ = 0;
     int rescale_frames_ = 0;
     // Render targets are this many times the guest's size (RECOMP_D3D9_SCALE).
     float scale_ = recomp_env("D3D9_SCALE")
-                       ? std::max(1.0f, std::min(8.0f, (float)atof(recomp_env("D3D9_SCALE"))))
+                       ? std::max(0.25f, std::min(8.0f, (float)atof(recomp_env("D3D9_SCALE"))))
                        : 1.0f;
     id<MTLTexture> pass_color_[4] = {nil, nil, nil, nil};
     // Test86 HDR: the guest id of the pass's first colour target, and whether this frame had the core

@@ -6516,6 +6516,47 @@ static void test_dinput() {
 
 // Miles Sound System: every import has the arity its decorated name states,
 // so a call through it leaves ESP where the caller expects.
+// A foreground exclusive mouse against the focus: DirectX 8 SDK, IDirectInputDevice8::Acquire and
+// GetDeviceState, and the pointer that comes back with it.
+static void test_dinput_focus() {
+    cpu_reset();
+    CHECK_EQ(call_shim(tramp("DINPUT.dll", "DirectInputCreateA"), {0x400000, 0x0500, sc(0), 0}), DI_OK);
+    const uint32_t di = rd32(sc(0)), guid = sc(0x40), state = sc(0x600), df = sc(0x100);
+    const uint8_t mouse[16] = {0x60, 0x2B, 0x1D, 0x6F, 0xA0, 0xD5, 0xCF, 0x11, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00};
+    memcpy(gm_ptr(guid), mouse, 16);
+    CHECK_EQ(call_method(di, DI_CreateDevice, {guid, sc(0x50), 0}), DI_OK);
+    const uint32_t ms = rd32(sc(0x50));
+    memset(gm_ptr(df), 0, 24);
+    wr32(df, 24);
+    wr32(df + 4, 16);
+    wr32(df + 8, 2);
+    wr32(df + 12, DIMOUSESTATE_SIZE);
+    CHECK_EQ(call_method(ms, DID_SetDataFormat, {df}), DI_OK);
+    enum { SetCooperativeLevel = 13, Unacquire = 8, EXCLUSIVE_FOREGROUND = 5 };
+    CHECK_EQ(call_method(ms, SetCooperativeLevel, {0x20004, EXCLUSIVE_FOREGROUND}), DI_OK);
+    host_set_app_active(true);
+    CHECK(host_cursor_visible());
+    CHECK_EQ(call_method(ms, DID_Acquire, {}), DI_OK);
+    CHECK(!host_cursor_visible() && host_mouse_relative_wanted());
+    CHECK_EQ(call_method(ms, SetCooperativeLevel, {0x20004, 6}), 0x800700AAu); // DIERR_ACQUIRED
+    CHECK_EQ(call_method(ms, DID_Acquire, {}), S_FALSE);
+    host_set_app_active(false);
+    CHECK_EQ(call_method(ms, DID_GetDeviceState, {DIMOUSESTATE_SIZE, state}), 0x8007001Eu); // INPUTLOST, once
+    CHECK(host_cursor_visible() && !host_mouse_relative_wanted());
+    CHECK_EQ(call_method(ms, DID_GetDeviceState, {DIMOUSESTATE_SIZE, state}), 0x8007000Cu); // NOTACQUIRED
+    CHECK_EQ(call_method(ms, DID_Acquire, {}), 0x80070005u); // OTHERAPPHASPRIO
+    CHECK(host_cursor_visible());
+    host_set_app_active(true);
+    CHECK_EQ(call_method(ms, DID_Acquire, {}), DI_OK);
+    CHECK_EQ(call_method(ms, DID_GetDeviceState, {DIMOUSESTATE_SIZE, state}), DI_OK);
+    CHECK(!host_cursor_visible());
+    CHECK_EQ(call_method(ms, Unacquire, {}), DI_OK);
+    CHECK(host_cursor_visible());
+    CHECK_EQ(call_method(ms, DID_Acquire, {}), DI_OK);
+    CHECK_EQ(call_method(ms, 2 /* Release */, {}), 0u); // the last one lets the pointer go
+    CHECK(host_cursor_visible() && !host_mouse_relative_wanted());
+}
+
 static void test_mss32_arities() {
     cpu_reset();
     struct {
@@ -9437,6 +9478,10 @@ static void test_dsound_data_path() {
     }
     CHECK_EQ(call_method(buf, B_Unlock, {w1, l1, w2, l2}), DS_OK);
     g_plays.clear();
+    CHECK_EQ(call_method(buf, B_Play, {0, 0, 0}), DS_OK); // still playing: it goes on, nothing restarts
+    CHECK_EQ(g_plays.size(), 0u);
+    CHECK_EQ(call_method(buf, B_Stop), DS_OK);
+    CHECK_EQ(call_method(buf, 13, {0}), DS_OK);
     CHECK_EQ(call_method(buf, B_Play, {0, 0, 0}), DS_OK);
     CHECK_EQ(g_plays.size(), 1u);
     if (g_plays.size() == 1)
@@ -9678,6 +9723,88 @@ static void test_dsound_stream_pacing() {
     g_queued_accepted = 0;
     g_queues.clear();
     g_test_audio_pos = 0;
+}
+
+// ---------------------------------------------------------------------------
+// What a playing buffer hears of Unlock, Play and the loss of the focus.
+static void test_dsound_playing_buffer() {
+    cpu_reset();
+    g_queue_enabled = false;
+    g_test_audio_pos = 0;
+    const uint32_t ds = make_dsound(), size = 4096;
+    const uint32_t buf = make_buffer(ds, 2, 22050, 16, size, sc(4));
+    CHECK(buf != 0);
+    CHECK_EQ(call_method(buf, B_SetVolume, {(uint32_t)-300}), DS_OK);
+    CHECK_EQ(call_method(buf, B_Play, {0, 0, DSBPLAY_LOOPING}), DS_OK);
+    auto lock = [&](uint32_t off, uint32_t bytes) {
+        CHECK_EQ(call_method(buf, B_Lock, {off, bytes, sc(0x300), sc(0x304), sc(0x308), sc(0x30c), 0}), DS_OK);
+    };
+    // Unlock with nothing written leaves the sound alone.
+    g_plays.clear();
+    g_test_audio_pos = 1024;
+    lock(0, 512);
+    CHECK_EQ(call_method(buf, B_Unlock, {rd32(sc(0x300)), 0, 0, 0}), DS_OK);
+    CHECK_EQ(g_plays.size(), 0u);
+    // Only the part past the wrap was written: it lies at the start of the ring.
+    g_queue_enabled = true;
+    g_queues.clear();
+    lock(size - 256, 512);
+    CHECK_EQ(rd32(sc(0x30c)), 256u);
+    memset(gm_ptr(rd32(sc(0x300))), 0x11, 256);
+    memset(gm_ptr(rd32(sc(0x308))), 0x22, 256);
+    CHECK_EQ(call_method(buf, B_Unlock, {rd32(sc(0x300)), 0, rd32(sc(0x308)), 256}), DS_OK);
+    CHECK_EQ(g_queues.size(), 1u);
+    if (!g_queues.empty())
+        CHECK(g_queues[0].bytes == 256 && g_queues[0].pcm[0] == 0x22);
+    g_queue_enabled = false;
+    call_method(buf, B_Stop, {});
+
+    // Play on a playing buffer changes the looping, not the position.
+    const uint32_t loop = make_buffer(ds, 2, 22050, 16, size, sc(4));
+    g_test_audio_pos = 0;
+    CHECK_EQ(call_method(loop, B_Play, {0, 0, DSBPLAY_LOOPING}), DS_OK);
+    g_test_audio_pos = 2048;
+    g_plays.clear();
+    CHECK_EQ(call_method(loop, B_Play, {0, 0, 0}), DS_OK);
+    CHECK_EQ(g_plays.size(), 1u);
+    if (!g_plays.empty())
+        CHECK(g_plays[0].loop == 0 && g_plays[0].start_offset == 2048);
+    call_method(loop, B_Stop, {});
+
+    // A sound started in the background is silent until the focus comes back.
+    const uint32_t quiet = make_buffer(ds, 2, 22050, 16, size, sc(4));
+    CHECK_EQ(call_method(quiet, B_SetVolume, {(uint32_t)-300}), DS_OK);
+    host_set_app_active(false);
+    dsound_focus_changed();
+    g_plays.clear();
+    CHECK_EQ(call_method(quiet, B_Play, {0, 0, 0}), DS_OK);
+    CHECK_EQ(g_plays.size(), 1u);
+    if (!g_plays.empty()) {
+        CHECK_EQ(g_plays[0].volume, -10000);
+        host_set_app_active(true);
+        dsound_focus_changed();
+        CHECK_EQ(g_audio_volumes[g_plays[0].channel], -300);
+    }
+    host_set_app_active(true);
+    g_test_audio_pos = 0;
+}
+
+// DS3DBUFFER and DS3DLISTENER are 64 bytes each, with the distances and factors at the end.
+static void test_dsound_3d_structures() {
+    cpu_reset();
+    const uint32_t ds = make_dsound(), buf = make_buffer(ds, 1, 22050, 16, 256, sc(4)), iid = sc(0x40);
+    const uint8_t b3d[16] = {0x86, 0xFA, 0x9A, 0x27, 0x81, 0x49, 0xCE, 0x11, 0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60};
+    memcpy(gm_ptr(iid), b3d, 16);
+    CHECK_EQ(call_method(buf, 0, {iid, sc(0x60)}), S_OK);
+    const uint32_t b3 = rd32(sc(0x60)), out = sc(0x500);
+    memset(gm_ptr(out), 0xcc, 80);
+    wr32(out, 64);
+    CHECK_EQ(call_method(b3, 3 /* GetAllParameters */, {out}), DS_OK);
+    CHECK(rdf32(out + 52) == 1.0f && rdf32(out + 56) == 1000000000.0f);
+    CHECK_EQ(rd32(out + 28), 360u);
+    CHECK_EQ(rd32(out + 64), 0xccccccccu); // nothing past the structure
+    wr32(out, 60);
+    CHECK_EQ(call_method(b3, 3, {out}), DSERR_INVALIDPARAM);
 }
 
 // ---------------------------------------------------------------------------
@@ -13065,6 +13192,9 @@ int main() {
         {"flip ownership", test_flip_ownership},
         {"out-pointer guards", test_out_pointer_guards},
         {"DirectSound data path", test_dsound_data_path},
+        {"DirectSound on a playing buffer", test_dsound_playing_buffer},
+        {"DirectSound 3D structures", test_dsound_3d_structures},
+        {"DirectInput and the focus", test_dinput_focus},
         {"audio formats", test_dsound_formats},
         {"DirectSound notify", test_dsound_notify},
         {"DirectSound streaming", test_dsound_stream},

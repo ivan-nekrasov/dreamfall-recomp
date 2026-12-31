@@ -5,6 +5,7 @@
 enum VideoSurfaceType : uint32_t {
     VIDEO_XRGB8888 = 3,
     VIDEO_RGB555 = 9,
+    VIDEO_ARGB8888 = 5, // BINKSURFACE32A: opaque where the video has no alpha
     VIDEO_RGB565 = 10,
 };
 

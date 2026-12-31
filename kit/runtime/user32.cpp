@@ -4,12 +4,14 @@
 // Windows are bookkeeping only: no pixels are produced here. The host layer
 // (Task 7) pushes real events in with host_post_message() and the guest pulls
 // them out through PeekMessageA/GetMessageA exactly as it would on Win32.
+#include "loader.h"
 #include "user32_internal.h"
 #include "gdi_image.h"
 #include "win32.h"
 #include "../platform/os.h"
 #include "memory.h"
 
+#include <atomic>
 #include <algorithm>
 #include <array>
 #include <deque>
@@ -42,7 +44,9 @@ uint32_t g_next_gdi = 0x00028004;
 uint32_t g_main_hwnd = 0;
 uint32_t g_cursor = 0;
 int32_t g_cursor_x = 0, g_cursor_y = 0;
-int32_t g_cursor_show = 0;
+std::atomic<bool> g_mouse_exclusive{false};
+std::atomic<uint32_t> g_cursor_moves{0};
+std::atomic<int32_t> g_cursor_show{0}; // read by the window's thread
 int32_t g_clip[4] = {0, 0, 0, 0};
 bool g_clipped = false;
 bool (*g_message_waiter)() = nullptr;
@@ -164,6 +168,26 @@ void host_set_client_cursor_pos(uint32_t hwnd, int32_t x, int32_t y) {
     host_set_cursor_pos(int32_t(uint32_t(x) + uint32_t(origin_x)),
                         int32_t(uint32_t(y) + uint32_t(origin_y)));
 }
+uint32_t host_cursor_client_pos(int32_t *x, int32_t *y) {
+    int32_t origin_x = 0, origin_y = 0;
+    client_origin(host_main_window(), &origin_x, &origin_y);
+    *x = g_cursor_x - origin_x;
+    *y = g_cursor_y - origin_y;
+    return g_cursor_moves;
+}
+static std::atomic<bool> g_app_active{true};
+void host_set_app_active(bool on) {
+    g_app_active = on;
+}
+bool host_app_active() {
+    return g_app_active;
+}
+void host_set_mouse_exclusive(bool on) {
+    g_mouse_exclusive = on;
+}
+bool host_mouse_relative_wanted() {
+    return g_mouse_exclusive && g_cursor_show < 0;
+}
 void host_set_message_waiter(bool (*fn)()) {
     g_message_waiter = fn;
 }
@@ -176,6 +200,11 @@ bool host_messages_pending() {
 bool host_window_visible(uint32_t hwnd) {
     Window *w = find_window(hwnd);
     return w && w->visible;
+}
+void host_cursor_count(bool show, const char *who) {
+    g_cursor_show += show ? 1 : -1;
+    if (std::abs(g_cursor_show) < 4 && recomp_env("TRACE_POINTER"))
+        LOGW("user32: ShowCursor(%d) by %s -> count %d", show, who, g_cursor_show.load());
 }
 bool host_cursor_visible() {
     return g_cursor_show >= 0;
@@ -914,8 +943,19 @@ void u_TranslateMessage(X86 *c) {
     uint32_t msg = rd32(p + 4), vk = rd32(p + 8), lparam = rd32(p + 12);
     if (msg == 0x0100 || msg == 0x0104) { // WM_KEYDOWN / WM_SYSKEYDOWN
         uint32_t ch = 0;
-        if (vk >= 0x30 && vk <= 0x5a)
-            ch = vk; // digits and letters
+        const bool shifted = (g_key_state[0x10] & 0x80) != 0;
+        if (vk >= '0' && vk <= '9')
+            ch = shifted ? (uint32_t)")!@#$%^&*("[vk - '0'] : vk;
+        else if (vk >= 'A' && vk <= 'Z')
+            ch = vk;
+        else if (vk >= 0x60 && vk <= 0x69)
+            ch = '0' + (vk - 0x60); // the number pad
+        else if (vk >= 0x6a && vk <= 0x6f && vk != 0x6c)
+            ch = (uint32_t)"*+ -./"[vk - 0x6a];
+        else if (vk >= 0xba && vk <= 0xc0)
+            ch = (uint32_t)(shifted ? ":+<_>?~" : ";=,-./`")[vk - 0xba];
+        else if (vk >= 0xdb && vk <= 0xde)
+            ch = (uint32_t)(shifted ? "{|}\"" : "[\\]'")[vk - 0xdb];
         else if (vk == 0x20)
             ch = ' ';
         else if (vk == 0x0d)
@@ -1279,6 +1319,17 @@ void u_SetCursor(X86 *c) {
 void u_SetCursorPos(X86 *c) {
     g_cursor_x = (int32_t)arg(c, 0);
     g_cursor_y = (int32_t)arg(c, 1);
+    ++g_cursor_moves;
+    if (recomp_env("TRACE_POINTER"))
+    {
+        std::string from;
+        for (uint32_t v : win32_stack_return_candidates(c->r[R_ESP], 0x200, loader_image_base(), loader_image_limit(), 10)) {
+            char buf[16];
+            snprintf(buf, sizeof buf, " %08x", v);
+            from += buf;
+        }
+        LOGW("user32: SetCursorPos(%d, %d) from%s", g_cursor_x, g_cursor_y, from.c_str());
+    }
     set_eax(c, 1);
 }
 void u_GetCursorPos(X86 *c) {
@@ -1304,7 +1355,7 @@ void u_GetKeyState(X86 *c) {
     set_eax(c, vk < 256 && g_key_state[vk] ? 0xff80 : 0);
 }
 void u_ShowCursor(X86 *c) {
-    g_cursor_show += arg(c, 0) ? 1 : -1;
+    host_cursor_count(arg(c, 0) != 0, "the game");
     set_eax(c, (uint32_t)g_cursor_show);
 }
 
@@ -1638,6 +1689,8 @@ const VkScan kVkScan[] = {
     {0x21, 0x49}, {0x6D, 0x4A}, {0x25, 0x4B}, {0x0C, 0x4C}, {0x27, 0x4D}, {0x6B, 0x4E},
     {0x23, 0x4F}, {0x28, 0x50}, {0x22, 0x51}, {0x2D, 0x52}, {0x2E, 0x53}, {0x7A, 0x57},
     {0x7B, 0x58}, {0xA0, 0x2A}, {0xA2, 0x1D}, {0xA3, 0x1D}, {0xA4, 0x38}, {0xA5, 0x38},
+    {0x60, 0x52}, {0x61, 0x4F}, {0x62, 0x50}, {0x63, 0x51}, {0x64, 0x4B}, {0x65, 0x4C}, // the number pad, after the
+    {0x66, 0x4D}, {0x67, 0x47}, {0x68, 0x48}, {0x69, 0x49}, {0x6E, 0x53}, {0x6F, 0x35}, // keys that answer for its codes
 };
 // (uCode, uMapType[, dwhkl]): 0 VK to scan, 1 scan to VK, 2 VK to character,
 // 3 scan to VK distinguishing left and right.

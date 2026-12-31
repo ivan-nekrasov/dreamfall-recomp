@@ -15,6 +15,7 @@ the remaining cases still build and run.  clang must be on PATH (a skip
 otherwise)."""
 
 import ctypes as C
+import math
 import os
 import platform
 import random
@@ -454,6 +455,14 @@ CASES = [
     Case("REPE SCASW scans words while they equal AX", 0x0D018000,
          [(0x0, "SCASW.REPE ES:EDI,AX"), (0x3, "RET")],
          "F3 66 AF  C3", lambda rng: scas_setup(rng, 2)),
+    Case("CVTTSS2SI truncates a float, not a double, and marks what does not fit", 0x0D019200,
+         [(0x0, "CVTTSS2SI EAX,dword ptr [ECX]"), (0x4, "CVTTSS2SI EDX,dword ptr [ECX + 0x4]"),
+          (0x9, "MOVSS XMM1,dword ptr [ECX + 0x8]"), (0xe, "CVTTSS2SI EBX,XMM1"), (0x12, "RET")],
+         "F3 0F 2C 01  F3 0F 2C 51 04  F3 0F 10 49 08  F3 0F 2C D9  C3",
+         lambda rng: {"regs": rand_regs(rng, ECX=SCRATCH),
+                      "mem": [(SCRATCH, struct.pack("<fff", rng.choice([32768.0, -1.75, 0.0, 1234.5]),
+                                                    rng.choice([3e9, -3e9, float("nan"), 7.99]),
+                                                    rng.uniform(-1e6, 1e6)))]}),
     Case("PUSH and POP of 16-bit registers move ESP by two", 0x0D019000,
          [(0x0, "PUSH AX"), (0x2, "PUSH CX"), (0x4, "POP DX"), (0x6, "POP BX"), (0x8, "RET")],
          "66 50  66 51  66 5A  66 5B  C3", lambda rng: {"regs": rand_regs(rng)}),
@@ -540,6 +549,78 @@ CASES = [
          [(0x0, "CMP ESI,EBP"), (0x2, "EMMS"), (0x4, "RET")],
          "39 EE  0F 77  C3", lambda rng: {"regs": rand_regs(rng)}),
 ]
+
+# ---- Forms a review found wrong (2026-12-30): each differed from the emulator before its fix.
+def two_doubles(rng, a, b):
+    return {"regs": rand_regs(rng, ECX=SCRATCH + 0x40, EDX=SCRATCH + 0x80, ESI=SCRATCH + 0x40, EDI=SCRATCH + 0x80),
+            "mem": [(SCRATCH + 0x40, struct.pack("<dd", a, b))]}
+
+
+def trig_setup(rng):
+    return two_doubles(rng, rng.choice([rng.uniform(-3, 3), rng.uniform(-3, 3), 1e20, -3e25]), 0.0)
+
+
+def trig_case(name, addr, mnem, code):
+    return Case("%s reports its range in C2 after FXAM" % name, addr,
+                [(0, "FLD qword ptr [ECX]"), (2, "FXAM"), (4, mnem), (6, "FNSTSW AX"),
+                 (8, "AND EAX,0x400"), (13, "FSTP float ptr [EDX]"), (15, "RET")],
+                "DD01 D9E5 %s DFE0 2500040000 D91A C3" % code, trig_setup)
+
+
+def check_fprem(native, emu):
+    # A remainder is exact, so it is checked against its definition: the emulator's rounds are only close.
+    a, b = rd_double(native, SCRATCH + 0x40), rd_double(native, SCRATCH + 0x48)
+    assert rd_double(native, SCRATCH + 0x80) == math.fmod(a, b)
+
+
+def bit_string_setup(rng):
+    return {"regs": rand_regs(rng, ECX=SCRATCH + 0x1000, EAX=rng.randint(-900, 900) & 0xffffffff),
+            "mem": [(SCRATCH + 0xf00, bytes(rng.randrange(256) for _ in range(0x200)))]}
+
+
+CASES += [
+    trig_case("FSIN", 0x0D020100, "FSIN", "D9FE"),
+    trig_case("FCOS", 0x0D020140, "FCOS", "D9FF"),
+    Case("LAHF reads flags a later instruction overwrites", 0x0D020180,
+         [(0, "CMP EAX,EBX"), (2, "LAHF"), (3, "XOR ECX,ECX"), (5, "RET")], "39D8 9F 31C9 C3",
+         lambda rng: {"regs": rand_regs(rng, EBX=rng.choice([0, 1, 0x80000000, 0xffffffff]))}),
+    Case("BTS with a signed register index into memory", 0x0D0201C0,
+         [(0, "BTS dword ptr [ECX],EAX"), (3, "RET")], "0FAB01 C3", bit_string_setup),
+    Case("BTC with a 16-bit register index into memory", 0x0D020200,
+         [(0, "BTC word ptr [ECX],AX"), (4, "RET")], "660FBB01 C3", bit_string_setup),
+    Case("BTR with an immediate index beyond the operand", 0x0D020240,
+         [(0, "BTR dword ptr [ECX],0x27"), (4, "RET")], "0FBA3127 C3", bit_string_setup),
+    Case("XCHG of a byte register with memory it addresses", 0x0D020280,
+         [(0, "XCHG byte ptr [EAX],AL"), (2, "RET")], "8600 C3",
+         lambda rng: {"regs": rand_regs(rng, EAX=SCRATCH + 0x40),
+                      "mem": [(SCRATCH + 0x40, bytes([rng.randrange(256)]))]}),
+    Case("XCHG spelled register first", 0x0D0202C0,
+         [(0, "XCHG AL,byte ptr [EAX]"), (2, "RET")], "8600 C3",
+         lambda rng: {"regs": rand_regs(rng, EAX=SCRATCH + 0x40),
+                      "mem": [(SCRATCH + 0x40, bytes([rng.randrange(256)]))]}),
+    Case("BSF of a word in memory", 0x0D020300,
+         [(0, "BSF AX,word ptr [ECX]"), (4, "SETZ DL"), (7, "XOR ECX,ECX"), (9, "RET")], "660FBC01 0F94C2 31C9 C3",
+         lambda rng: {"regs": rand_regs(rng, ECX=SCRATCH + 0x40),
+                      "mem": [(SCRATCH + 0x40, struct.pack("<HH", rng.choice([0, 0x10, 0x8000]), 0xffff))]}),
+    Case("MINSD and MAXSD", 0x0D020340,
+         [(0, "MOVSD XMM0,qword ptr [ESI]"), (4, "MINSD XMM0,qword ptr [ESI + 0x8]"),
+          (9, "MOVSD qword ptr [EDI],XMM0"), (13, "MOVSD XMM0,qword ptr [ESI]"),
+          (17, "MAXSD XMM0,qword ptr [ESI + 0x8]"), (22, "MOVSD qword ptr [EDI + 0x8],XMM0"), (27, "RET")],
+         "F20F1006 F20F5D4608 F20F1107 F20F1006 F20F5F4608 F20F114708 C3",
+         lambda rng: two_doubles(rng, rng.uniform(-9, 9), rng.uniform(-9, 9))),
+    Case("FSCALE with large, small and infinite scales", 0x0D020380,
+         [(0, "FLD qword ptr [ECX + 0x8]"), (3, "FLD qword ptr [ECX]"), (5, "FSCALE"),
+          (7, "FSTP qword ptr [EDX]"), (9, "FSTP ST0"), (11, "RET")], "DD4108 DD01 D9FD DD1A DDD8 C3",
+         lambda rng: two_doubles(rng, rng.choice([1.5, -2.0, 7.25]),
+                                 rng.choice([3.9, -3.9, 100.0, float("inf"), float("-inf"), 30000.0, -30000.0]))),
+    Case("FPREM reduces exactly over several rounds", 0x0D0203C0,
+         [(0, "FLD qword ptr [ECX + 0x8]"), (3, "FLD qword ptr [ECX]"), (5, "FPREM"), (7, "FNSTSW AX"),
+          (9, "SAHF"), (10, "JP 0x0d0203c5"), (12, "FSTP qword ptr [EDX]"), (14, "FSTP ST0"),
+          (16, "XOR EAX,EAX"), (18, "RET")], "DD4108 DD01 D9F8 DFE0 9E 7AF9 DD1A DDD8 31C0 C3",
+         lambda rng: two_doubles(rng, rng.uniform(1, 2) * 2.0 ** rng.randint(60, 250), rng.uniform(1, 7)),
+         ignore=((SCRATCH + 0x80, 8),), check=check_fprem),
+]
+
 
 
 def integer_copy_setup(rng, value=None):

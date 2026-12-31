@@ -61,6 +61,7 @@ def render_header(cfg):
     lines.append("#define RECOMP_CONTROLS_XINPUT %d" % int(native["xinput"]))
     lines.append("#define RECOMP_CONTROLS_DINPUT %d" % int(native["dinput"]))
     lines.append("#define RECOMP_CONTROLS_NATIVE_AXES %s" % c_string(",".join(native["axes"])))
+    lines.append("#define RECOMP_CONTROLS_NATIVE_NAME %s" % c_string(native["name"]))
     lines.append("#define RECOMP_CONTROLS_NATIVE_BUTTONS %s" % c_string(",".join(native["buttons"])))
     lines.append("#define RECOMP_GUEST_SIZE %s" % c_hex(game["guest_size"]))
     lines.append("#define RECOMP_RESUMABLE_STACKS %d" %
@@ -85,6 +86,7 @@ def render_header(cfg):
     lines.append("#define RECOMP_SETTINGS_FILTERING_DEFAULT %d" % cfg["settings"]["filtering_default"])
     lines.append("#define RECOMP_SETTINGS_FILTERING_KEY %s" % c_string(cfg["settings"]["filtering_key"]))
     lines.append("#define RECOMP_SETTINGS_PAGE_TABS %d" % (cfg["settings"]["page"] == "tabs"))
+    lines.append("#define RECOMP_UNDER_NOTCH %d" % cfg["settings"]["under_notch"])
     lines.append("#define RECOMP_SETTINGS_CORE_MOD %s" % c_string(cfg["settings"]["core_mod"]))
     lines.append("#define RECOMP_SMOOTH_SCALING %d" % (cfg["settings"]["scaling"] == "smooth"))
     # The launcher's data: what to call the game, where to get it, where an

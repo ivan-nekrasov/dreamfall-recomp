@@ -83,8 +83,11 @@ struct BinkPlayer {
     AVRational fps{};
     uint32_t t0 = 0, paused_at = 0, count = 0, current = 1;
     bool paused = false;
+    bool begun = false; // the clock starts with the first frame, not with BinkOpen
     bool eof = false, flushed = false, failed = false;
     bool have_frame = false, audio_started = false, audio_unavailable = false;
+    bool muted = false;
+    uint32_t volume = 32768; // SDK scale: 32768 is the recorded level
 
     ~BinkPlayer() {
         if (channel >= 0) {
@@ -379,6 +382,7 @@ void BinkOpen(X86 *c) {
     set_eax(c, rec);
 }
 
+void apply_volume(const BinkPlayer &p);
 // Start with PCM, convert the shared channel to a stream, then append until
 // a second is queued. Refused chunks stay pending for the next service call.
 void service_audio(uint32_t rec, BinkPlayer &p) {
@@ -408,6 +412,7 @@ void service_audio(uint32_t rec, BinkPlayer &p) {
                 play.bits = 16;
                 host_audio_play(&play);
                 p.audio_started = host_audio_stream(p.channel) >= 0;
+                apply_volume(p);
             }
             if (!p.audio_started) {
                 if (p.channel >= 0) {
@@ -453,6 +458,12 @@ void BinkDoFrame(X86 *c) {
         p->current = p->count;
         write_frame_count(rec, *p);
         return;
+    }
+    if (!p->begun) {
+        p->begun = true;
+        p->t0 = host_millis();
+        if (p->paused)
+            p->paused_at = p->t0;
     }
     p->have_frame = false;
     for (;;) {
@@ -500,13 +511,35 @@ void BinkDoFrame(X86 *c) {
     write_frame_count(rec, *p);
 }
 
+// Back to the first packet of the file, with both decoders empty.
+void rewind_input(BinkPlayer &p) {
+    if (av_seek_frame(p.input, p.video_index, 0, AVSEEK_FLAG_BACKWARD) < 0)
+        LOGW("bink: cannot rewind");
+    for (AVPacket *packet : p.video_packets)
+        av_packet_free(&packet);
+    p.video_packets.clear();
+    avcodec_flush_buffers(p.video);
+    if (p.audio)
+        avcodec_flush_buffers(p.audio);
+    p.eof = p.flushed = false;
+}
+
+// After the last frame comes the first (binkw32 1.x: FrameNum = FrameNum < Frames ? FrameNum + 1 : 1).
+// A guest that wants one showing stops by itself on the last frame; one that loops just goes on. Sound
+// already queued plays out and the beginning follows it.
 void BinkNextFrame(X86 *c) {
     uint32_t rec = arg(c, 0);
     if (BinkPlayer *p = player_for(rec)) {
-        if (host_close_requested())
+        if (host_close_requested() || p->failed)
             p->current = p->count;
-        else if (p->current < UINT32_MAX)
+        else if (p->current < p->count)
             ++p->current;
+        else {
+            log_once("bink.loop", "bink: record %08x starts again after its %u frames", rec, p->count);
+            rewind_input(*p);
+            p->current = 1;
+            p->t0 += (uint32_t)av_rescale((int64_t)p->count * 1000, p->fps.den, p->fps.num);
+        }
         write_frame_count(rec, *p);
         service_audio(rec, *p);
     }
@@ -542,11 +575,18 @@ void BinkPause(X86 *c) {
             if (!p->paused) {
                 p->paused_at = host_millis();
                 p->paused = true;
+                if (p->channel >= 0)
+                    host_audio_hold(p->channel, 1);
             }
         } else if (p->paused) {
             p->t0 += host_millis() - p->paused_at;
             p->paused = false;
+            if (p->channel >= 0)
+                host_audio_hold(p->channel, 0);
         }
+        wr32(arg(c, 0) + 0xdc, arg(c, 1)); // HBINK's Paused, which guests read
+        set_eax(c, arg(c, 1));
+        return;
     }
     set_eax(c, 0);
 }
@@ -584,9 +624,9 @@ void BinkCopyToBuffer(X86 *c) {
     if (!p || !p->have_frame || p->failed)
         return;
     uint32_t type = arg(c, 6) & 0xff;
-    if (type != VIDEO_RGB565 && type != VIDEO_RGB555 && type != VIDEO_XRGB8888)
+    if (type != VIDEO_RGB565 && type != VIDEO_RGB555 && type != VIDEO_XRGB8888 && type != VIDEO_ARGB8888)
         return;
-    uint64_t bpp = type == VIDEO_XRGB8888 ? 4 : 2;
+    uint64_t bpp = type == VIDEO_XRGB8888 || type == VIDEO_ARGB8888 ? 4 : 2;
     uint64_t pitch = arg(c, 2), xbytes = (uint64_t)arg(c, 4) * bpp;
     uint64_t rows = std::min(arg(c, 3), (uint32_t)p->frame->height);
     uint64_t row_bytes = (uint64_t)p->frame->width * bpp;
@@ -599,6 +639,9 @@ void BinkCopyToBuffer(X86 *c) {
         video_error("copy destination is outside guest memory or pitch");
         return;
     }
+    log_once("bink.copy", "bink: first copy: %ux%u, surface type %u, pitch %u, luma at the centre %u", p->frame->width,
+             p->frame->height, type, arg(c, 2), p->frame->data[0][(p->frame->height / 2) * p->frame->linesize[0] + p->frame->width / 2]);
+    d3d9_note_video_copy((uint32_t)start);
     for (uint32_t row = 0; row < rows; ++row)
         video_frame_convert_row(g_mem + start + row * pitch,
                                 p->frame->data[0] + (ptrdiff_t)row * p->frame->linesize[0],
@@ -691,6 +734,78 @@ void BinkGetError(X86 *c) {
     set_eax(c, g_error_string);
 }
 
+#ifdef RECOMP_HAVE_FFMPEG
+void apply_volume(const BinkPlayer &p) {
+    if (p.channel < 0 || !p.audio_started)
+        return;
+    const double gain = p.muted ? 0.0 : p.volume / 32768.0;
+    host_audio_set_volume(p.channel, gain <= 0.00001 ? -10000 : std::clamp((int)std::lround(2000.0 * std::log10(gain)), -10000, 0));
+}
+#endif
+// (bink, track, volume)
+void BinkSetVolume(X86 *c) {
+#ifdef RECOMP_HAVE_FFMPEG
+    if (BinkPlayer *p = player_for(arg(c, 0))) {
+        p->volume = (uint32_t)std::clamp((int32_t)arg(c, 2), 0, 65536);
+        apply_volume(*p);
+    }
+#endif
+    set_eax(c, 0);
+}
+void BinkSetSoundOnOff(X86 *c) {
+#ifdef RECOMP_HAVE_FFMPEG
+    if (BinkPlayer *p = player_for(arg(c, 0))) {
+        p->muted = !arg(c, 1);
+        apply_volume(*p);
+    }
+#endif
+    set_eax(c, arg(c, 1));
+}
+// (bink, frame, flags): back to the start, then forward to the frame before the one asked for.
+void BinkGoto(X86 *c) {
+    const uint32_t rec = arg(c, 0);
+#ifdef RECOMP_HAVE_FFMPEG
+    BinkPlayer *p = player_for(rec);
+    if (p && !p->failed) {
+        const uint32_t want = std::clamp(arg(c, 1), 1u, p->count);
+        rewind_input(*p);
+        p->pending.clear();
+        p->pending_pos = 0;
+        if (p->channel >= 0) {
+            host_audio_stop(p->channel);
+            dx_free_audio_channel(p->channel);
+            p->channel = -1;
+        }
+        p->audio_started = p->have_frame = false;
+        p->current = 1;
+        const bool paused = p->paused;
+        p->paused = true; // no sound while skipping
+        for (uint32_t f = 1; f < want && !p->failed; ++f) {
+            const uint32_t esp = c->r[R_ESP];
+            BinkDoFrame(c);
+            c->r[R_ESP] = esp;
+            p->pending.clear();
+            p->pending_pos = 0;
+        }
+        p->paused = paused;
+        p->current = want;
+        p->t0 = host_millis() - (uint32_t)((uint64_t)(want - 1) * 1000 * p->fps.den / p->fps.num);
+        if (paused)
+            p->paused_at = host_millis();
+        write_frame_count(rec, *p);
+    }
+#endif
+    (void)rec;
+    set_eax(c, 0);
+}
+// A Direct3D 9 surface, as binkw32 answers: BINKSURFACE32A for A8R8G8B8, BINKSURFACE32 for X8R8G8B8.
+void BinkDX9SurfaceType(X86 *c) {
+    ComObj *s = com_this_arg(c);
+    set_eax(c, s && s->kind == K_D3D9SURFACE && s->rmask == 21   ? VIDEO_ARGB8888
+                : s && s->kind == K_D3D9SURFACE && s->rmask == 22 ? VIDEO_XRGB8888
+                                                                  : 0xffffffffu);
+}
+
 #define BINK(name, bytes, fn) {"binkw32.dll", "_Bink" #name "@" #bytes, (bytes) / 4, fn}
 #define SMACK(name, bytes, fn) {"smackw32.dll", "_Smack" #name "@" #bytes, (bytes) / 4, fn}
 
@@ -702,6 +817,10 @@ const ImportShim g_video_shims[] = {
     BINK(OpenMiles, 4, ret0),
     BINK(SetSoundSystem, 8, ret1),
     BINK(DDSurfaceType, 4, BinkDDSurfaceType),
+    BINK(DX9SurfaceType, 4, BinkDX9SurfaceType),
+    BINK(SetVolume, 12, BinkSetVolume),
+    BINK(SetSoundOnOff, 8, BinkSetSoundOnOff),
+    BINK(Goto, 12, BinkGoto),
     BINK(DoFrame, 4, BinkDoFrame),
     BINK(NextFrame, 4, BinkNextFrame),
     BINK(Wait, 4, BinkWait),

@@ -1,6 +1,7 @@
 // metal_surface.mm - the CAMetalLayer side of the swapchain: refresh rate and
 // the layer a test uses when it has no window.
 #include "metal_device.h"
+#include "../../gpu_time.h"
 
 #import <TargetConditionals.h>
 #if TARGET_OS_IPHONE
@@ -123,20 +124,26 @@ bool MetalDevice::set_swapchain_hdr(Swapchain s, bool on) {
     dispatch_async(dispatch_get_main_queue(), ^{
       [CATransaction begin];
       [CATransaction setDisableActions:YES];
+      const bool exact = g_host_exact_colours.load();
       if (on) {
-          CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB);
+          CGColorSpaceRef native = [NSScreen mainScreen].colorSpace.CGColorSpace;
+          CGColorSpaceRef cs = exact || !native ? nullptr : CGColorSpaceCreateExtendedLinearized(native);
+          if (!cs)
+              cs = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB);
           layer.wantsExtendedDynamicRangeContent = YES;
           layer.colorspace = cs;
           layer.pixelFormat = MTLPixelFormatRGBA16Float;
           CGColorSpaceRelease(cs);
       } else {
           layer.wantsExtendedDynamicRangeContent = NO;
-          layer.colorspace = nil;
+          CGColorSpaceRef cs = exact ? CGColorSpaceCreateWithName(kCGColorSpaceSRGB) : nullptr;
+          layer.colorspace = cs; // null: the display's own
+          CGColorSpaceRelease(cs);
           layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
       }
       [CATransaction commit];
       fprintf(stderr, "[gpu] Metal presentation: HDR output %s (EDR headroom now %.2f, potential %.2f)\n",
-              on ? "ON: RGBA16F extended linear sRGB" : "OFF: BGRA8", g_edr_current.load(), g_edr_potential.load());
+              on ? "ON: RGBA16F extended linear" : "OFF: BGRA8", g_edr_current.load(), g_edr_potential.load());
     });
     return true;
 #endif
@@ -488,5 +495,25 @@ extern "C" double host_mac_safe_top_points(void) {
         return screen ? screen.safeAreaInsets.top : 0.0;
     }
     return 0.0;
+}
+@interface NSWindow (PointerReport)
+@property(nonatomic) NSRect mouseConfinementRect;
+@end
+extern "C" void host_mac_pointer_report(void *window, char *out, int size) {
+    NSWindow *w = (__bridge NSWindow *)window;
+    const NSRect c = w.mouseConfinementRect, f = w.frame, l = w.contentLayoutRect;
+    snprintf(out, (size_t)size, "confinement %.0f,%.0f %.0fx%.0f; frame %.0f,%.0f %.0fx%.0f; layout %.0fx%.0f; screens %lu",
+             c.origin.x, c.origin.y, c.size.width, c.size.height, f.origin.x, f.origin.y, f.size.width, f.size.height,
+             l.size.width, l.size.height, (unsigned long)NSScreen.screens.count);
+}
+// A move as the mouse would make it, which the confinement applies to. 0 without the permission to post events.
+extern "C" int host_mac_post_move(double x, double y) {
+    if (!CGPreflightPostEventAccess())
+        return 0;
+    CGEventRef e = CGEventCreateMouseEvent(nullptr, kCGEventMouseMoved, CGPointMake(x, y), kCGMouseButtonLeft);
+    CGEventPost(kCGHIDEventTap, e);
+    CFRelease(e);
+    usleep(50000);
+    return 1;
 }
 #endif

@@ -492,7 +492,19 @@ bool host_window_visible(uint32_t hwnd);
 // ---------------------------------------------------------------------------
 X86 *guest_current_context();
 uint32_t guest_current_thread_id();
+void recomp_test_throw(X86 *c, const char *name); // RECOMP_TEST_THROW, kernel32.cpp
 bool host_cursor_visible();
+// user32 ShowCursor, for the game and for the system parts that call it themselves.
+void host_cursor_count(bool show, const char *who);
+// The game holds the mouse in DirectInput's exclusive mode and shows no pointer: it wants the mouse's own
+// movement, which has no screen edges, and the pointer stays where it is.
+void host_set_mouse_exclusive(bool on);
+// Whether the program is in front; true until the host reports otherwise.
+void host_set_app_active(bool on);
+bool host_app_active();
+bool host_mouse_relative_wanted();
+// Where the pointer is for the game, in client pixels, and how often SetCursorPos has moved it.
+uint32_t host_cursor_client_pos(int32_t *x, int32_t *y);
 bool host_cursor_clip(int32_t out[4]);
 
 // Calls the window's WNDPROC through recomp_call.

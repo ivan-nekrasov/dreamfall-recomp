@@ -34,6 +34,11 @@ static uint32_t callback_sp, cleanup_reg, outer_reg;
 static bool raise_in_cleanup, unknown_sentinel;
 static void cleanup_block(X86 *c);
 static void surgery(X86 *c);
+static constexpr uint32_t CONTINUATION = LANDING + 64, MS_TABLE_CASE = LANDING + 80;
+static constexpr uint32_t EXCEPT_BLOCK = LANDING + 96;
+static void ms_continuation(X86 *c);
+static void except_block(X86 *c);
+static void ms_establishing(X86 *c);
 
 static uint32_t invoke(X86 *c, const char *name, std::initializer_list<uint32_t> args) {
     return guest_call(c, imports_resolve("KERNEL32.dll", name), args.begin(), (int)args.size());
@@ -48,7 +53,8 @@ static void registration(X86 *c, uint32_t at, uint32_t next, uint32_t handler) {
 
 static void search(X86 *c) {
     uint32_t record = arg(c, 0), context = arg(c, 2);
-    CHECK(arg(c, 3) == 0);
+    CHECK(gm_valid(arg(c, 3), 4)); // DispatcherContext
+    CHECK(rd32(c->fs_base) < arg(c, 1)); // the dispatcher's own registration heads the chain
     CHECK(visits < 16);
     if (visits < 16) {
         seen[visits] = arg(c, 1);
@@ -63,7 +69,13 @@ static void search(X86 *c) {
     c->r[R_EAX] = 1;
 }
 
+static unsigned continued;
 static void continue_execution(X86 *c) {
+    ++continued;
+    if (rd32(arg(c, 0)) == 0xe0000001) { // a filter that repairs registers in CONTEXT
+        wr32(arg(c, 2) + 0xa4, 0x11112222); // Ebx
+        wr32(arg(c, 2) + 0xb0, 0x33334444); // Eax
+    }
     c->r[R_EAX] = 0;
 }
 
@@ -93,7 +105,7 @@ static void block(X86 *c) {
     CHECK(heap_owns(first_record)); // the abandoned dispatcher still owns live exception data
     CHECK(rd32(first_record) == 0x12345678);
     CHECK(c->r[R_EAX] == 0xabcdef);
-    CHECK(recomp_seh_pending_target() == 0);
+    CHECK(recomp_seh_pending_target() <= 1); // no target; a dispatch is still live
     CHECK(recomp_seh_test_frame_count(c) == 2); // dispatcher and its callees remain live
     CHECK(c->r[R_ESP] < c->r[R_EBP]);           // still on the dispatcher's guest stack
     uint32_t reg = c->r[R_EBP];
@@ -123,6 +135,16 @@ extern "C" void recomp_call(X86 *c, uint32_t target) {
     }
     if (target == SURGERY) {
         surgery(c);
+        return;
+    }
+    if (target == CONTINUATION) {
+        ms_continuation(c);
+        return;
+    }
+    if (target == MS_TABLE_CASE)
+        return;
+    if (target == EXCEPT_BLOCK) {
+        except_block(c);
         return;
     }
     if (target == LANDING) {
@@ -514,8 +536,10 @@ static void fatal_case(const char *which) {
         wr32(reg, reg);
     if (!strcmp(which, "invalid"))
         wr32(c.fs_base, HEAP_BASE);
-    if (!strcmp(which, "continue"))
+    if (!strcmp(which, "continue")) { // not allowed for a noncontinuable exception
         wr32(reg + 4, handler_continue);
+        invoke(&c, "RaiseException", {0x12345678, 1, 0, 0});
+    }
     if (!strcmp(which, "missing-target"))
         invoke(&c, "RtlUnwind", {reg + 12, 0, 0, 0});
     if (!strcmp(which, "missing-checkpoint")) {
@@ -523,6 +547,171 @@ static void fatal_case(const char *which) {
         recomp_jump(&c, LANDING);
     }
     invoke(&c, "RaiseException", {0x12345678, 0, 0, 0});
+}
+
+// A Microsoft C++ frame: [reg-4] saved ESP, reg next, +4 handler, +8 state, EBP = reg+0xc.
+static uint32_t ms_handler, ms_reg, ms_caught, ms_throws, ms_after, ms_nested;
+static void ms_throw(X86 *c) {
+    recomp_profile_push(12); // abandoned
+    c->r[R_ESP] -= 40;
+    invoke(c, "RaiseException", {0xe06d7363, 1, 0, 0});
+    ++ms_after;
+}
+// What __CxxFrameHandler, _UnwindNestedFrames and _JumpToContinuation do to the chain and the registers.
+static void ms_accept(X86 *c) {
+    const uint32_t reg = arg(c, 1), record = arg(c, 0);
+    if (rd32(record + 4) & 6) {
+        c->r[R_EAX] = 1;
+        return;
+    }
+    const uint32_t saved = rd32(c->fs_base);
+    CHECK(rd32(saved) != 0 && saved < reg);
+    invoke(c, "RtlUnwind", {reg, 0, record, 0});
+    CHECK(rd32(c->fs_base) == reg);
+    wr32(saved, reg);
+    wr32(c->fs_base, saved);
+    recomp_jump(c, MS_TABLE_CASE); // a jump table inside the catch block: not the way out
+    if (ms_nested) {
+        --ms_nested;
+        const uint32_t outer = ms_reg, throws = ms_throws;
+        ms_throws = 1;
+        ms_establishing(c); // the catch block calls something that throws and catches by itself
+        ms_throws = throws;
+        ms_reg = outer;
+    }
+    wr32(c->fs_base, rd32(rd32(c->fs_base)));
+    CHECK(rd32(c->fs_base) == reg);
+    recomp_eh_unlink(c);
+    c->r[R_ESP] = rd32(reg - 4);
+    c->r[R_EBP] = reg + 0xc;
+    recomp_jump(c, CONTINUATION);
+    CHECK(false);
+}
+static void ms_epilogue(X86 *c) {
+    const uint32_t reg = c->r[R_EBP] - 0xc;
+    CHECK(c->r[R_ESP] < reg); // the chain is restored before the stack is
+    wr32(c->fs_base, rd32(reg));
+    recomp_eh_unlink(c);
+    c->r[R_ESP] = c->r[R_EBP];
+}
+static void ms_continuation(X86 *c) {
+    ++ms_caught;
+    if (ms_caught < ms_throws)
+        ms_throw(c); // a loop around the try block: the same checkpoint again
+    ms_epilogue(c);
+}
+static void ms_establishing(X86 *c) {
+    c->r[R_EBP] = c->r[R_ESP];
+    c->r[R_ESP] -= 12;
+    const uint32_t reg = c->r[R_ESP];
+    wr32(reg, rd32(c->fs_base));
+    wr32(reg + 4, ms_handler);
+    wr32(c->fs_base, reg);
+    {
+        jmp_buf *b_ = recomp_eh_enter(c);
+        if (RECOMP_SETJMP(*b_)) {
+            recomp_eh_land(c);
+            return;
+        }
+    }
+    c->r[R_ESP] -= 32;
+    wr32(reg - 4, c->r[R_ESP]);
+    if (ms_throws)
+        ms_throw(c);
+    ms_epilogue(c);
+}
+static void microsoft_frames() {
+    X86 c;
+    loader_init_context(&c);
+    const uint32_t esp = c.r[R_ESP], depth = recomp_callback_depth(), profile = recomp_profile_depth();
+    for (uint32_t throws : {0u, 1u, 3u})
+        for (uint32_t nested : {0u, 1u}) {
+            ms_throws = throws;
+            ms_nested = throws ? nested : 0;
+            ms_caught = ms_after = 0;
+            c.r[R_ESP] = esp;
+            ms_establishing(&c);
+            CHECK(ms_after == 0);
+            CHECK(ms_caught >= throws);
+            CHECK(c.r[R_ESP] == esp);
+            CHECK(rd32(c.fs_base) == 0xffffffff);
+            CHECK(recomp_eh_test_count() == 0);
+            CHECK(recomp_seh_pending_target() == 0);
+            CHECK(recomp_callback_depth() == depth);
+            CHECK(recomp_profile_depth() == profile);
+        }
+    // EXCEPTION_CONTINUE_EXECUTION: the raise returns.
+    c.r[R_ESP] -= 32;
+    registration(&c, c.r[R_ESP], 0xffffffff, handler_continue);
+    invoke(&c, "RaiseException", {0x406d1388, 0, 0, 0}); // naming a thread: answered without a dispatch
+    CHECK(continued == 0);
+    c.r[R_EBX] = c.r[R_ESI] = 7;
+    const uint32_t at = c.r[R_ESP];
+    invoke(&c, "RaiseException", {0x12345678, 0, 0, 0});
+    CHECK(continued == 1 && c.r[R_EBX] == 7 && c.r[R_ESI] == 7 && c.r[R_ESP] == at);
+    invoke(&c, "RaiseException", {0xe0000001, 0, 0, 0});
+    CHECK(continued == 2 && c.r[R_EBX] == 0x11112222 && c.r[R_EAX] == 0x33334444 && c.r[R_ESI] == 7);
+    CHECK(c.r[R_ESP] == at && rd32(c.fs_base) == at);
+    CHECK(recomp_seh_pending_target() == 0);
+    loader_init_context(&c);
+}
+
+// __try / __except of Microsoft C (_except_handler3): the record lies at EBP-0x10, the saved ESP at EBP-0x18, and the
+// handler jumps to a block that begins with MOV ESP, [EBP-0x18].
+static uint32_t except_handler, excepts;
+static void except_accept(X86 *c) {
+    const uint32_t reg = arg(c, 1), record = arg(c, 0);
+    invoke(c, "RtlUnwind", {reg, 0, record, 0});
+    c->r[R_EBP] = reg + 0x10;
+    recomp_call(c, EXCEPT_BLOCK);
+    CHECK(false);
+}
+static void except_block(X86 *c) {
+    if (recomp_seh_pending_target())
+        recomp_eh_except(c, EXCEPT_BLOCK); // first from the handler: over to the function's own host frame
+    c->r[R_ESP] = rd32(c->r[R_EBP] - 0x18);
+    ++excepts;
+    const uint32_t reg = c->r[R_EBP] - 0x10;
+    wr32(c->fs_base, rd32(reg));
+    recomp_eh_unlink(c);
+    c->r[R_ESP] = c->r[R_EBP];
+}
+static void except_function(X86 *c, bool raises) {
+    c->r[R_EBP] = c->r[R_ESP];
+    const uint32_t reg = c->r[R_EBP] - 0x10;
+    c->r[R_ESP] = reg - 8;
+    wr32(reg, rd32(c->fs_base));
+    wr32(reg + 4, except_handler);
+    wr32(c->fs_base, reg);
+    {
+        jmp_buf *b_ = recomp_eh_enter(c);
+        if (RECOMP_SETJMP(*b_)) {
+            recomp_eh_land(c);
+            return;
+        }
+    }
+    c->r[R_ESP] -= 32;
+    wr32(reg - 8, c->r[R_ESP]);
+    if (raises) {
+        recomp_profile_push(13); // abandoned
+        invoke(c, "RaiseException", {0xc0000094, 0, 0, 0});
+        CHECK(false);
+    }
+    except_block(c); // the same instruction reached without an exception changes nothing
+    --excepts;
+}
+static void except_frames() {
+    X86 c;
+    loader_init_context(&c);
+    const uint32_t esp = c.r[R_ESP], depth = recomp_callback_depth(), profile = recomp_profile_depth();
+    for (bool raises : {true, false, true, true}) {
+        excepts = 0;
+        except_function(&c, raises);
+        CHECK(excepts == raises);
+        CHECK(c.r[R_ESP] == esp && rd32(c.fs_base) == 0xffffffff);
+        CHECK(recomp_eh_test_count() == 0 && recomp_seh_pending_target() == 0);
+        CHECK(recomp_callback_depth() == depth && recomp_profile_depth() == profile);
+    }
 }
 
 static void teardown() {
@@ -658,6 +847,7 @@ int main(int argc, char **argv) {
     handler_accept = imports_alloc_trampoline("SEH.dll", "accept", accept, ARGC_CDECL);
     handler_continue =
         imports_alloc_trampoline("SEH.dll", "continue", continue_execution, ARGC_CDECL);
+    ms_handler = imports_alloc_trampoline("SEH.dll", "microsoft", ms_accept, ARGC_CDECL);
     cleanup_handler = imports_alloc_trampoline("SEH.dll", "cleanup", cleanup_accept, ARGC_CDECL);
     outer_handler = imports_alloc_trampoline("SEH.dll", "outer", outer_accept, ARGC_CDECL);
     if (diagnostic)
@@ -675,6 +865,9 @@ int main(int argc, char **argv) {
     cleanup_landing(false);
     cleanup_landing(false, true);
     cleanup_landing(true);
+    except_handler = imports_alloc_trampoline("SEH.dll", "except3", except_accept, ARGC_CDECL);
+    microsoft_frames();
+    except_frames();
     teardown();
     char exe[4096];
     CHECK(os_exe_path(exe, sizeof exe) == 0);

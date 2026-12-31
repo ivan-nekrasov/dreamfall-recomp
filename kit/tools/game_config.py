@@ -118,12 +118,16 @@ def load_controls(controls, touch, source):
     controls["mapped"] = mapped
 
     native = dict(controls.get("native", {}))
-    unknown_native = sorted(k for k in native if k not in ("xinput", "dinput", "axes", "buttons"))
+    unknown_native = sorted(k for k in native if k not in ("xinput", "dinput", "axes", "buttons", "name"))
     if unknown_native:
-        raise ValueError("%s: [controls.native] may name only xinput, dinput, axes, buttons, not %s"
+        raise ValueError("%s: [controls.native] may name only xinput, dinput, axes, buttons, name, not %s"
                          % (source, ", ".join(unknown_native)))
     native.setdefault("xinput", True)
     native.setdefault("dinput", True)
+    # The product name DirectInput reports: a game may pick its button layout by it.
+    name = native.setdefault("name", "Controller")
+    if not isinstance(name, str) or not name or not all(" " <= ch <= "~" and ch not in "\\\"" for ch in name):
+        raise ValueError("%s: [controls.native] name must be plain text, not %r" % (source, name))
     if not isinstance(native["xinput"], bool) or not isinstance(native["dinput"], bool):
         raise ValueError("%s: [controls.native] xinput and dinput must be booleans" % source)
     axes = native.setdefault("axes", ["x", "y", "z", "rz", "rx", "ry"])
@@ -204,6 +208,10 @@ def load(game_dir):
     scaling = settings.setdefault("scaling", "integer")
     if scaling not in ("integer", "smooth"):
         raise ValueError('%s: [settings] scaling must be "integer" or "smooth", not %r' % (source, scaling))
+    # Full screen on a MacBook with a camera housing: false keeps the picture below it, as macOS's own full-screen
+    # spaces do; true covers the whole panel, both sides of the housing included.
+    if not isinstance(settings.setdefault("under_notch", False), bool):
+        raise ValueError("%s: [settings] under_notch must be true or false" % source)
     launcher = cfg.setdefault("launcher", {})
     launcher.setdefault("title", game["name"])
     launcher.setdefault("store", "")

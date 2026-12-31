@@ -233,6 +233,8 @@ bool host_gate_pointer_place(int32_t x, int32_t y);
 // when this returns true. Buttons and wheel use the same position mapping.
 HitResult host_gate_window_pointer(int32_t x, int32_t y, int32_t *dx, int32_t *dy);
 bool host_gate_window_motion(int32_t x, int32_t y, double dx, double dy, HitResult *hit);
+// The drawable position that maps to a guest position, through the layout clicks go through. False before one.
+bool host_gate_guest_to_drawable(int32_t gx, int32_t gy, double *x, double *y);
 
 // A resize is a latest-value mailbox independent of presenter acknowledgement.
 // The next input event rebuilds layout geometry at this size, including when

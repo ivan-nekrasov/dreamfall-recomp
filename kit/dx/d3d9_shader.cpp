@@ -27,6 +27,10 @@ int operand_count(uint32_t op, uint32_t major, uint32_t minor, bool pixel) {
     case OP_EXPP:
     case OP_LOGP:
     case OP_TEXDP3:
+    case OP_TEXBEM:
+    case OP_TEXM3X3PAD:
+    case OP_TEXM3X3TEX:
+    case OP_TEXM3X3VSPEC:
     case OP_TEXREG2AR:
     case OP_TEXREG2GB:
     case OP_DSX:
@@ -220,6 +224,7 @@ Program load(const std::vector<uint8_t> &code) {
         Inst in;
         in.op = op;
         in.ctrl = (t >> 16) & 0xff;
+        in.coissue = p.pixel && p.major == 1 && (t >> 30 & 1);
         size_t k = at, end = at + len;
         if (count > 0 && has_destination(op)) {
             in.has_dst = true;
@@ -253,6 +258,7 @@ Program load(const std::vector<uint8_t> &code) {
             p.max_const = in.src[1].index + 4;
         if (count == 0 || !has_destination(op))
             in.has_dst = false;
+        p.writes_fog |= !p.pixel && in.has_dst && in.dst.type == R_RASTOUT && in.dst.index == 1;
         p.code.push_back(in);
         i = end;
     }

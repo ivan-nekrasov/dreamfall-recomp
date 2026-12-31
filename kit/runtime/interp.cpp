@@ -581,6 +581,7 @@ uint32_t flag_cf(const X86 *c, const Flags &f) {
         return f.a < f.b;
     case IMUL:
         return f.cf;
+    case NOP: // nothing pending: the guest's own field is current
     case INC:
     case DEC:
         return c->eflags_cf; // INC and DEC leave CF alone

@@ -1,5 +1,6 @@
 // platform_ui_desktop.cpp - the SDL host on desktop and Android. Desktop
 // uses a resizable window and file picker; Android uses fullscreen touch.
+#include "game_config.h"
 #include "platform_ui.h"
 
 #include "../game_path.h"
@@ -88,6 +89,11 @@ void redirect_stdio_to_logcat() {
 #endif
 
 void platform_ui_init_hints() {
+#if defined(__APPLE__) && RECOMP_UNDER_NOTCH
+    // A full-screen space leaves the strip beside the camera housing black. SDL's own full screen is a
+    // borderless window over the whole panel, menu bar hidden, which covers it.
+    SDL_SetHint(SDL_HINT_VIDEO_MAC_FULLSCREEN_SPACES, "0");
+#endif
 #ifdef __ANDROID__
     redirect_stdio_to_logcat();
     // SDL_HINT_ORIENTATIONS is set per device class in platform_ui_create_window

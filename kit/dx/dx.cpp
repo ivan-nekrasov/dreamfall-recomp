@@ -557,8 +557,10 @@ int32_t dx_alloc_audio_channel() {
 
 void dx_free_audio_channel(int32_t ch) {
     auto &used = audio_channels();
-    if (ch >= 0 && (size_t)ch < used.size())
+    if (ch >= 0 && (size_t)ch < used.size()) {
         used[(size_t)ch] = false;
+        host_audio_release(ch);
+    }
 }
 
 // Group the file players in one callback: the runtime has four frame slots,

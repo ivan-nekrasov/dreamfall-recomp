@@ -13,3 +13,7 @@ inline std::atomic<uint64_t> g_host_game_gpu_frames{0}; // game frames presented
 // Test86 HDR output: the D3D9 renderer's frame had the core mod's pre-HUD scene marker (its alpha marks the
 // scene, the HUD cleared it). Set by d3d9_metal at present, read when the presenter stages the frame.
 inline std::atomic<bool> g_host_hdr_scene_mask{false};
+// The presenter shows linear light, up to this many times SDR white; 0: an ordinary picture.
+inline std::atomic<float> g_host_hdr_headroom{0.0f};
+// The picture's colours are sRGB and shown so; false: in the display's own primaries, as an untagged picture is.
+inline std::atomic<bool> g_host_exact_colours{false};

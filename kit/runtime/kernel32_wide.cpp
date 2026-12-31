@@ -400,12 +400,19 @@ bool filetime_fields(uint32_t p, struct tm &t, uint16_t &ms) {
     ms = (uint16_t)((ticks % 10000000ull) / 10000);
     return os_gmtime(seconds, &t) == 0;
 }
-void k_FileTimeToLocalFileTime(X86 *c) {
+// Both use the offset in force now, whatever the date converted, as Windows documents.
+void shift_filetime(X86 *c, int sign) {
     uint32_t src = arg(c, 0), dst = arg(c, 1);
     bool ok = src && dst && gm_valid(src, 8) && gm_valid(dst, 8);
-    if (ok)
-        memmove(g_mem + dst, g_mem + src, 8); // The virtual machine uses UTC.
+    if (ok) {
+        const uint64_t t = rd64(src) + (uint64_t)(sign * host_utc_offset((int64_t)time(nullptr), nullptr) * 10000000ll);
+        wr32(dst, (uint32_t)t);
+        wr32(dst + 4, (uint32_t)(t >> 32));
+    }
     set_eax(c, ok ? 1 : 0);
+}
+void k_FileTimeToLocalFileTime(X86 *c) {
+    shift_filetime(c, 1);
 }
 // Need for Speed Carbon and its msvcr71/msvcp71 (game.toml [modules.aux]).
 // Guest threads are scheduled cooperatively, so plain reads and writes are
@@ -445,7 +452,7 @@ void k_GetComputerNameA(X86 *c) {
     set_eax(c, 1);
 }
 void k_LocalFileTimeToFileTime(X86 *c) {
-    k_FileTimeToLocalFileTime(c); // The virtual machine uses UTC both ways.
+    shift_filetime(c, -1);
 }
 void k_LockFile(X86 *c) {
     set_eax(c, 1); // one process owns the files

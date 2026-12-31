@@ -20,6 +20,23 @@ void recomp_seh_frame_leave(X86 *c);
 void recomp_seh_land(X86 *c);
 uint32_t recomp_seh_pending_target(void);
 void recomp_seh_intercept(X86 *c, uint32_t target);
+/* Microsoft C++ and __except frames. The establishing function takes a checkpoint after publishing its
+ * registration (or after the _EH_prolog / __SEH_prolog call that does); every later write of the chain head
+ * retires the records below it. A catch block and the __except filter run on the dispatcher's stack; when the
+ * C runtime leaves for the function itself, the host stack goes back to the checkpoint and the function
+ * continues there. The checkpoint stays armed: a function may catch more than once. */
+#ifdef _WIN32
+#define RECOMP_SETJMP(b) setjmp(b)
+#define RECOMP_LONGJMP(b, v) longjmp(b, v)
+#else /* without the signal mask, which costs a system call on macOS */
+#define RECOMP_SETJMP(b) _setjmp(b)
+#define RECOMP_LONGJMP(b, v) _longjmp(b, v)
+#endif
+jmp_buf *recomp_eh_enter(X86 *c);
+void recomp_eh_unlink(X86 *c);
+void recomp_eh_land(X86 *c);
+/* Before MOV ESP,[EBP-18h], the first instruction of an __except block. */
+void recomp_eh_except(X86 *c, uint32_t at);
 /* Verbose-only, bounded validation. Logs the first failure and last good point. */
 void recomp_seh_validate_chain(X86 *c, const char *phase, const char *detail);
 
@@ -34,6 +51,7 @@ void recomp_seh_unwind(X86 *c, uint32_t target, uint32_t target_ip, uint32_t rec
                        uint32_t retval);
 
 #ifdef POPM_TESTING
+uint32_t recomp_eh_test_count(void);
 typedef void (*RecompSehUnhandledHook)(X86 *, uint32_t record, uint32_t context);
 void recomp_seh_test_unhandled_hook(RecompSehUnhandledHook hook);
 uint32_t recomp_seh_test_frame_count(X86 *c);

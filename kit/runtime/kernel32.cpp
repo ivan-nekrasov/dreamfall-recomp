@@ -70,7 +70,7 @@ namespace {
 std::string g_game_dir =
     std::string(RECOMP_DEVELOPER_EXE).substr(0, std::string(RECOMP_DEVELOPER_EXE).rfind('/'));
 std::string g_cur_dir = RECOMP_GUEST_ROOT;
-uint32_t g_last_error = 0;
+thread_local uint32_t g_last_error = 0; // each guest thread runs on a host thread of its own
 jmp_buf g_exit_jmp;
 bool g_exit_jmp_valid = false;
 bool g_exited = false;
@@ -845,7 +845,33 @@ void k_ReadFile(X86 *c) {
         set_eax(c, 0);
         return;
     }
+    // An OVERLAPPED names the file position itself. The read completes at once, which
+    // Windows allows: the caller sees TRUE, a filled OVERLAPPED and its event set.
+    const uint32_t overlapped = arg(c, 4);
+    if (overlapped && !gm_valid(overlapped, 20)) {
+        set_last_error(ERROR_ACCESS_DENIED_);
+        set_eax(c, 0);
+        return;
+    }
+    if (overlapped)
+        os_fd_seek(o->fd, (int64_t)((uint64_t)rd32(overlapped + 12) << 32 | rd32(overlapped + 8)), OS_SEEK_SET);
     int64_t n = os_fd_read(o->fd, g_mem + buf, want);
+    if (overlapped) {
+        const bool end = n == 0 && want;
+        wr32(overlapped, end ? 0xc0000011u : n < 0 ? 0xc0000185u : 0); // STATUS_END_OF_FILE, _IO_DEVICE_ERROR
+        wr32(overlapped + 4, n > 0 ? (uint32_t)n : 0);
+        if (HObj *event = handle_get(rd32(overlapped + 16) & ~1u, H_EVENT)) {
+            event->signalled = true;
+            sched_wake_all();
+        }
+        if (end) {
+            if (pread)
+                wr32(pread, 0);
+            set_last_error(38); // ERROR_HANDLE_EOF
+            set_eax(c, 0);
+            return;
+        }
+    }
     if (recomp_env("TRACE_FILES"))
         LOGW("file: read handle=%08x want=%u got=%lld", arg(c, 0), want, (long long)n);
     if (n < 0) {
@@ -905,9 +931,8 @@ void k_SetFilePointer(X86 *c) {
         set_eax(c, INVALID_HANDLE_VALUE_);
         return;
     }
-    int64_t off = dist;
-    if (phigh)
-        off |= ((int64_t)(int32_t)rd32(phigh)) << 32;
+    // With a high part the low one is unsigned.
+    int64_t off = phigh ? (int64_t)((uint64_t)rd32(phigh) << 32 | (uint32_t)dist) : dist;
     int whence = method == 1 ? OS_SEEK_CUR : method == 2 ? OS_SEEK_END : OS_SEEK_SET;
     int64_t pos = os_fd_seek(o->fd, off, whence);
     if (pos < 0) {
@@ -936,6 +961,36 @@ void k_GetFileSize(X86 *c) {
     if (phigh)
         wr32(phigh, (uint32_t)(st.size >> 32));
     set_eax(c, (uint32_t)st.size);
+}
+
+void k_GetFileSizeEx(X86 *c) {
+    HObj *o = handle_get(arg(c, 0), H_FILE);
+    const uint32_t out = arg(c, 1);
+    OsStat st{};
+    if (!o || !out || !gm_valid(out, 8) || os_fd_stat(o->fd, &st) != 0) {
+        set_last_error(ERROR_INVALID_HANDLE_);
+        set_eax(c, 0);
+        return;
+    }
+    wr32(out, (uint32_t)st.size);
+    wr32(out + 4, (uint32_t)((uint64_t)st.size >> 32));
+    set_eax(c, 1);
+}
+
+// (file, overlapped, bytes, wait): every transfer has completed by now (k_ReadFile).
+void k_GetOverlappedResult(X86 *c) {
+    const uint32_t overlapped = arg(c, 1), bytes = arg(c, 2);
+    if (!overlapped || !gm_valid(overlapped, 20)) {
+        set_last_error(87); // ERROR_INVALID_PARAMETER
+        set_eax(c, 0);
+        return;
+    }
+    if (bytes)
+        wr32(bytes, rd32(overlapped + 4));
+    const uint32_t status = rd32(overlapped);
+    if (status)
+        set_last_error(status == 0xc0000011u ? 38 : 1117); // ERROR_HANDLE_EOF, ERROR_IO_DEVICE
+    set_eax(c, status == 0);
 }
 
 void k_CloseHandle(X86 *c) {
@@ -1083,8 +1138,10 @@ std::string module_file_name(uint32_t hmod) {
         for (const auto &kv : modules())
             if (kv.second == hmod) {
                 path = RECOMP_GUEST_ROOT "\\" + kv.first;
-                break;
+                return path;
             }
+        if (const LoaderModule *m = loader_module_containing(hmod); m && m->base == hmod)
+            path = RECOMP_GUEST_ROOT "\\" + m->name; // a translated DLL beside the program
     }
     return path;
 }
@@ -1493,6 +1550,24 @@ void k_GetDiskFreeSpaceA(X86 *c) {
     disk_free_space(c);
 }
 
+// (directory, free to the caller, total, free): 64-bit byte counts, each pointer optional.
+// Saves go to the profile, so its volume is the one that matters.
+void k_GetDiskFreeSpaceExA(X86 *c) {
+    uint64_t bytes = 0;
+    const char *profile = recomp_env("PROFILE_DIR");
+    if ((!profile || !*profile || os_free_space(profile, &bytes) != 0) && os_free_space(".", &bytes) != 0) {
+        set_last_error(ERROR_PATH_NOT_FOUND_);
+        set_eax(c, 0);
+        return;
+    }
+    for (int i = 1; i <= 3; ++i)
+        if (const uint32_t out = arg(c, i); out && gm_valid(out, 8)) {
+            wr32(out, (uint32_t)bytes);
+            wr32(out + 4, (uint32_t)(bytes >> 32));
+        }
+    set_eax(c, 1);
+}
+
 void k_GetSystemDirectoryA(X86 *c) {
     static const char dir[] = "C:\\Windows\\System32";
     uint32_t buf = arg(c, 0), size = arg(c, 1);
@@ -1605,17 +1680,20 @@ void put_systemtime(uint32_t p, const struct tm &t, int millis) {
     wr16(p + 14, (uint16_t)millis);
 }
 
+// The seconds and the milliseconds of one reading: from two clocks the time stepped back once a second.
 void k_GetLocalTime(X86 *c) {
     struct tm t{};
-    os_localtime((int64_t)time(nullptr), &t);
-    put_systemtime(arg(c, 0), t, (int)(host_millis() % 1000));
+    const uint64_t us = os_wall_time_us();
+    os_localtime((int64_t)(us / 1000000ull), &t);
+    put_systemtime(arg(c, 0), t, (int)(us / 1000ull % 1000));
     set_eax(c, 0);
 }
 
 void k_GetSystemTime(X86 *c) {
     struct tm t{};
-    os_gmtime((int64_t)time(nullptr), &t);
-    put_systemtime(arg(c, 0), t, (int)(host_millis() % 1000));
+    const uint64_t us = os_wall_time_us();
+    os_gmtime((int64_t)(us / 1000000ull), &t);
+    put_systemtime(arg(c, 0), t, (int)(us / 1000ull % 1000));
     set_eax(c, 0);
 }
 
@@ -1659,11 +1737,74 @@ void k_SystemTimeToFileTime(X86 *c) {
     set_eax(c, 1);
 }
 
+} // namespace
+// Seconds that the host's local time is ahead of UTC at a moment.
+int64_t host_utc_offset(int64_t at, bool *daylight) {
+    struct tm l{}, g{};
+    if (os_localtime(at, &l) != 0 || os_gmtime(at, &g) != 0)
+        return 0;
+    if (daylight)
+        *daylight = l.tm_isdst > 0;
+    const int days = l.tm_year != g.tm_year ? (l.tm_year > g.tm_year ? 1 : -1) : l.tm_yday - g.tm_yday;
+    return days * 86400ll + (l.tm_hour - g.tm_hour) * 3600ll + (l.tm_min - g.tm_min) * 60ll + (l.tm_sec - g.tm_sec);
+}
+namespace {
+// TIME_ZONE_INFORMATION: Bias, StandardName[32], StandardDate, StandardBias, DaylightName[32], DaylightDate,
+// DaylightBias, in minutes with UTC = local + bias. The dates are this year's clock changes in the
+// "nth weekday of a month" form, each in the local time that ends there. No daylight time: no dates.
 void k_GetTimeZoneInformation(X86 *c) {
-    uint32_t p = arg(c, 0);
-    if (p)
-        memset(g_mem + p, 0, 172);
-    set_eax(c, 0); // TIME_ZONE_ID_UNKNOWN
+    const uint32_t p = arg(c, 0);
+    if (!p || !gm_valid(p, 172)) {
+        set_last_error(87);
+        set_eax(c, 0xffffffffu);
+        return;
+    }
+    memset(g_mem + p, 0, 172);
+    const int64_t now = (int64_t)time(nullptr);
+    bool now_daylight = false, was = false;
+    host_utc_offset(now, &now_daylight);
+    struct tm g{};
+    os_gmtime(now, &g);
+    const int64_t year = now - g.tm_yday * 86400ll - g.tm_hour * 3600ll - g.tm_min * 60ll - g.tm_sec;
+    int64_t standard = host_utc_offset(now, nullptr), daylight = standard + 3600;
+    int changes = 0;
+    host_utc_offset(year, &was);
+    for (int day = 1; day <= 366; ++day) {
+        bool is = false;
+        host_utc_offset(year + day * 86400ll, &is);
+        if (is == was)
+            continue;
+        int64_t lo = year + (day - 1) * 86400ll, hi = year + day * 86400ll;
+        while (hi - lo > 1) {
+            const int64_t mid = (lo + hi) / 2;
+            bool d = false;
+            host_utc_offset(mid, &d);
+            (d == was ? lo : hi) = mid;
+        }
+        const int64_t before = host_utc_offset(lo, nullptr), after = host_utc_offset(hi, nullptr);
+        (was ? daylight : standard) = before;
+        (was ? standard : daylight) = after;
+        struct tm t{};
+        os_gmtime(hi + before, &t);
+        static const int length[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+        const uint32_t date = p + (is ? 152 : 68); // DaylightDate : StandardDate
+        wr16(date + 2, (uint16_t)(t.tm_mon + 1));
+        wr16(date + 4, (uint16_t)t.tm_wday);
+        wr16(date + 6, (uint16_t)(t.tm_mday + 7 > length[t.tm_mon] ? 5 : (t.tm_mday - 1) / 7 + 1));
+        wr16(date + 8, (uint16_t)t.tm_hour);
+        wr16(date + 10, (uint16_t)t.tm_min);
+        was = is;
+        ++changes;
+    }
+    if (changes != 2) { // none, or not a yearly rule: what holds now
+        standard = host_utc_offset(now, nullptr);
+        memset(g_mem + p + 68, 0, 16);
+        memset(g_mem + p + 152, 0, 16);
+    }
+    wr32(p, (uint32_t)(int32_t)(-standard / 60));
+    if (changes == 2)
+        wr32(p + 168, (uint32_t)(int32_t)(-(daylight - standard) / 60));
+    set_eax(c, changes != 2 ? 0 : now_daylight ? 2 : 1); // TIME_ZONE_ID_UNKNOWN, _STANDARD, _DAYLIGHT
 }
 
 // -------------------------------------------------------------------------
@@ -1722,7 +1863,9 @@ void k_QueryPerformanceCounter(X86 *c) {
     host_note_cadence("QueryPerformanceCounter");
     uint32_t p = arg(c, 0);
     if (p) {
-        uint64_t ticks = (uint64_t)host_millis() * 1000ull;
+        // Microseconds of the same clock host_millis reads, unless a test has pinned it.
+        const uint64_t ms = host_millis();
+        const uint64_t ticks = host_time_source_is_pinned() ? ms * 1000ull : host_guest_clock_us(os_monotonic_ns() / 1000ull);
         wr32(p, (uint32_t)ticks);
         wr32(p + 4, (uint32_t)(ticks >> 32));
     }
@@ -3821,6 +3964,16 @@ void k_SetThreadPriority(X86 *c) {
 
 void k_ExitProcess(X86 *c) {
     LOGW("ExitProcess(%u)", arg(c, 0));
+    if (arg(c, 0)) { // abort() and a failed start end here: say who asked
+        std::string line;
+        for (uint32_t v : win32_stack_return_candidates(c->r[R_ESP], 0x800, loader_image_base(),
+                                                        loader_image_limit(), 24)) {
+            char buf[16];
+            snprintf(buf, sizeof buf, " %08x", v);
+            line += buf;
+        }
+        LOGW("  return addresses on the stack, newest first:%s", line.c_str());
+    }
     if (request_process_exit(arg(c, 0)))
         return; // never returns
     publish_process_exit(arg(c, 0));
@@ -3981,6 +4134,9 @@ std::vector<uint32_t> win32_return_chain(uint32_t ebp, size_t max) {
 
 namespace {
 
+void k_SetConsoleCtrlHandler(X86 *c) {
+    set_eax(c, 1); // taken; no console ever sends it a signal
+}
 void k_RaiseException(X86 *c) {
     // 0x406D1388 is Visual C++'s SetThreadName convention: a debugger catches
     // it and reads THREADNAME_INFO {type 0x1000, name, thread id, flags};
@@ -4093,13 +4249,67 @@ void k_GetCPInfo(X86 *c) {
     set_eax(c, 1);
 }
 
+// Windows-1252, the ANSI page of a western system, differs from Latin-1 only here.
+const uint16_t cp1252_high[32] = {0x20ac, 0x81,   0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021, 0x02c6, 0x2030, 0x0160,
+                                  0x2039, 0x0152, 0x8d,   0x017d, 0x8f,   0x90,   0x2018, 0x2019, 0x201c, 0x201d, 0x2022,
+                                  0x2013, 0x2014, 0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0x9d,   0x017e, 0x0178};
+constexpr uint32_t CP_UTF8_ = 65001;
+std::u16string decode_multibyte(const std::string &s, uint32_t page) {
+    std::u16string out;
+    for (size_t i = 0; i < s.size();) {
+        const uint8_t b = (uint8_t)s[i++];
+        if (page != CP_UTF8_ || b < 0x80) {
+            out.push_back(page != CP_UTF8_ && b >= 0x80 && b < 0xa0 ? cp1252_high[b - 0x80] : b);
+            continue;
+        }
+        const int more = b >= 0xf0 && b < 0xf5 ? 3 : b >= 0xe0 ? 2 : b >= 0xc2 ? 1 : 0;
+        uint32_t v = b & (0x3f >> more);
+        int k = 0;
+        for (; k < more && i < s.size() && ((uint8_t)s[i] & 0xc0) == 0x80; ++k)
+            v = v << 6 | ((uint8_t)s[i++] & 0x3f);
+        if (!more || b >= 0xf5 || k < more)
+            out.push_back(0xfffd);
+        else if (v >= 0x10000) {
+            out.push_back((char16_t)(0xd800 + ((v - 0x10000) >> 10)));
+            out.push_back((char16_t)(0xdc00 + ((v - 0x10000) & 0x3ff)));
+        } else
+            out.push_back((char16_t)v);
+    }
+    return out;
+}
+std::string encode_multibyte(const std::u16string &s, uint32_t page) {
+    std::string out;
+    for (size_t i = 0; i < s.size(); ++i) {
+        uint32_t v = s[i];
+        if (page != CP_UTF8_) {
+            int at = -1;
+            for (int k = 0; k < 32 && at < 0; ++k)
+                if (cp1252_high[k] == v)
+                    at = 0x80 + k;
+            out.push_back((char)(at >= 0 ? at : v < 256 ? (int)v : '?'));
+            continue;
+        }
+        if (v >= 0xd800 && v < 0xdc00 && i + 1 < s.size() && s[i + 1] >= 0xdc00 && s[i + 1] < 0xe000)
+            v = 0x10000 + ((v - 0xd800) << 10) + (s[++i] - 0xdc00u);
+        if (v < 0x80)
+            out.push_back((char)v);
+        else if (v < 0x800)
+            out += {(char)(0xc0 | v >> 6), (char)(0x80 | (v & 63))};
+        else if (v < 0x10000)
+            out += {(char)(0xe0 | v >> 12), (char)(0x80 | (v >> 6 & 63)), (char)(0x80 | (v & 63))};
+        else
+            out += {(char)(0xf0 | v >> 18), (char)(0x80 | (v >> 12 & 63)), (char)(0x80 | (v >> 6 & 63)), (char)(0x80 | (v & 63))};
+    }
+    return out;
+}
+
 void k_MultiByteToWideChar(X86 *c) {
     uint32_t src = arg(c, 2);
     int32_t srclen = (int32_t)arg(c, 3);
     uint32_t dst = arg(c, 4);
     int32_t dstlen = (int32_t)arg(c, 5);
-    std::string s =
-        srclen < 0 ? gm_str(src) : std::string((const char *)(g_mem + src), (size_t)srclen);
+    const std::u16string s = decode_multibyte(
+        srclen < 0 ? gm_str(src) : std::string((const char *)(g_mem + src), (size_t)srclen), arg(c, 0));
     uint32_t need = (uint32_t)s.size() + (srclen < 0 ? 1 : 0);
     if (dstlen == 0 || !dst) {
         set_eax(c, need);
@@ -4107,7 +4317,7 @@ void k_MultiByteToWideChar(X86 *c) {
     }
     uint32_t n = need < (uint32_t)dstlen ? need : (uint32_t)dstlen;
     for (uint32_t i = 0; i < n; ++i)
-        wr16(dst + 2 * i, (uint16_t)(uint8_t)(i < s.size() ? s[i] : 0));
+        wr16(dst + 2 * i, (uint16_t)(i < s.size() ? s[i] : 0));
     if (recomp_env("TRACE_FILES") && srclen > 256)
         LOGW("file: MultiByteToWideChar cp=%u srclen=%d dstlen=%d -> %u", arg(c, 0), srclen, dstlen,
              n);
@@ -4119,13 +4329,14 @@ void k_WideCharToMultiByte(X86 *c) {
     int32_t srclen = (int32_t)arg(c, 3);
     uint32_t dst = arg(c, 4);
     int32_t dstlen = (int32_t)arg(c, 5);
-    std::string s;
+    std::u16string wide;
     for (int32_t i = 0; srclen < 0 || i < srclen; ++i) {
         uint16_t w = rd16(src + 2 * i);
         if (srclen < 0 && !w)
             break;
-        s.push_back((char)(w < 256 ? w : '?'));
+        wide.push_back((char16_t)w);
     }
+    const std::string s = encode_multibyte(wide, arg(c, 0));
     uint32_t need = (uint32_t)s.size() + (srclen < 0 ? 1 : 0);
     if (dstlen == 0 || !dst) {
         set_eax(c, need);
@@ -4626,10 +4837,28 @@ void sched_drive_release(void) {
 // ---------------------------------------------------------------------------
 // Table
 // ---------------------------------------------------------------------------
+// RECOMP_TEST_THROW=<constructor>,<thrower>,<part of a name>: the first open of such a file, or call of such an
+// import or COM method (IDirect3DDevice9::Clear), raises the game's own exception (guest addresses: a thiscall constructor and a cdecl
+// function that throws). It proves that the game's catch blocks work.
+void recomp_test_throw(X86 *c, const char *name) {
+    static const char *spec = recomp_env("TEST_THROW");
+    static bool done = false;
+    unsigned make = 0, raise = 0;
+    char part[128] = {};
+    if (!spec || done || sscanf(spec, "%x,%x,%127s", &make, &raise, part) != 3 || !strstr(name, part))
+        return;
+    done = true;
+    LOGW("test: raising the game's exception in \"%s\"", name);
+    const uint32_t object = heap_alloc(256, true);
+    c->r[R_ECX] = object;
+    guest_call(c, make, nullptr, 0);
+    guest_call(c, raise, &object, 1);
+}
 // Encoding-independent bodies shared by the ANSI and wide import tables.
 void create_file_named(X86 *c, const std::string &name) {
     if (recomp_env("TRACE_FILES"))
         LOGW("file: open \"%s\" -> \"%s\"", name.c_str(), win32_host_path(name).c_str());
+    recomp_test_throw(c, name.c_str());
     uint32_t access = arg(c, 1), disp = arg(c, 4);
     bool want_write = (access & 0x40000000u) != 0; // GENERIC_WRITE
     bool create = (disp == 1 || disp == 2 || disp == 4 || disp == 5);
@@ -4833,7 +5062,7 @@ void find_first_named(X86 *c, const std::string &pattern, bool wide) {
         }
         o.find_dir = host_dir;
         for (const auto &kv : listing(host_dir))
-            if (wildcard_match(leaf.c_str(), kv.second.c_str())) {
+            if (leaf == "*.*" || wildcard_match(leaf.c_str(), kv.second.c_str())) { // *.* is everything
                 o.matches.push_back(kv.second);
                 o.match_paths.push_back(host_dir + "/" + kv.second);
             }
@@ -5078,10 +5307,29 @@ void k_CreateWaitableTimerA(X86 *c) {
     set_eax(c, h);
 }
 
+uint32_t current_thread_handle() {
+    static uint32_t main_handle = 0;
+    GuestThread *t = cur_thread();
+    uint32_t h = t && t->handle ? t->handle : main_handle;
+    if (HObj *o = handle_get(h, H_THREAD)) {
+        ++o->references;
+        return h;
+    }
+    h = handle_new(H_THREAD); // the main thread has no handle until somebody asks for one
+    handles()[h].exit_code = STILL_ACTIVE_;
+    handles()[h].thread_ran = true;
+    if (!t || t->is_main)
+        main_handle = h;
+    return h;
+}
 void k_DuplicateHandle(X86 *c) {
     // One process, so a duplicate is the same handle. Closing either is
     // harmless: handle_close on an already closed handle reports failure.
     uint32_t source = arg(c, 1), target = arg(c, 3);
+    if (source == 0xfffffffeu) // GetCurrentThread(): a real handle that other threads can use
+        source = current_thread_handle();
+    else if (HObj *o = handle_any(source))
+        ++o->references; // each of the two is closed by itself
     if (target)
         wr32(target, source);
     set_eax(c, 1);
@@ -5318,12 +5566,13 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "FatalAppExitA", 2, nullptr},
     {"KERNEL32.dll", "GetDateFormatA", 6, nullptr},
     {"KERNEL32.dll", "GetTimeFormatA", 6, nullptr},
-    {"KERNEL32.dll", "GetDiskFreeSpaceExA", 4, nullptr},
+    {"KERNEL32.dll", "GetDiskFreeSpaceExA", 4, k_GetDiskFreeSpaceExA},
     {"KERNEL32.dll", "GetLongPathNameA", 3, nullptr},
-    {"KERNEL32.dll", "GetOverlappedResult", 4, nullptr},
+    {"KERNEL32.dll", "GetOverlappedResult", 4, k_GetOverlappedResult},
+    {"KERNEL32.dll", "GetFileSizeEx", 2, k_GetFileSizeEx},
     {"KERNEL32.dll", "HeapValidate", 3, nullptr},
     {"KERNEL32.dll", "QueueUserAPC", 3, nullptr},
-    {"KERNEL32.dll", "SetConsoleCtrlHandler", 2, nullptr},
+    {"KERNEL32.dll", "SetConsoleCtrlHandler", 2, k_SetConsoleCtrlHandler},
     {"KERNEL32.dll", "TerminateThread", 2, nullptr},
     {"KERNEL32.dll", "GetTimeZoneInformation", 1, k_GetTimeZoneInformation},
     // TLS / interlocked / critical sections

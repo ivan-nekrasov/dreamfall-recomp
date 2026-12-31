@@ -1,9 +1,12 @@
 // Internal ANSI/W implementation seam. Names are UTF-8; addresses stay guest values.
 #pragma once
+#include <cstdint>
+int64_t host_utc_offset(int64_t at, bool *daylight);
 #include "imports.h"
 #include <string>
 
 void kernel32_wide_register();
+void win32_extra_register();
 void create_file_named(X86 *c, const std::string &name);
 void get_file_attributes_named(X86 *c, const std::string &name);
 void set_file_attributes_named(X86 *c, const std::string &name);

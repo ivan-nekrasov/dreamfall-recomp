@@ -236,6 +236,7 @@ void poll_device(ComObj *d) {
     // vector bounded when the guest never drains it.
     if (d->buffer_size && d->events.size() > d->buffer_size) {
         size_t drop = d->events.size() - d->buffer_size;
+        d->events_lost = true;
         d->events.erase(d->events.begin(), d->events.begin() + (ptrdiff_t)drop);
         log_once("dinput.overflow", "dinput: the %u-event buffer overflowed; oldest events dropped",
                  d->buffer_size);
@@ -356,6 +357,24 @@ void Device_SetProperty(X86 *c) {
     com_ret(c, DIERR_UNSUPPORTED);
 }
 
+// "If the system mouse is acquired in exclusive mode, the pointer is removed from the screen until the
+// device is unacquired" (SetCooperativeLevel, DirectX SDK). It is user32's ShowCursor count that moves, and
+// a game may rely on finding it one lower: Dreamfall calls ShowCursor(TRUE) until it returns 0.
+void exclusive_mouse_pointer(const ComObj *d, bool acquired) {
+    if (d->dev_type == DIDEVTYPE_MOUSE && (d->di_coop & 1u /* DISCL_EXCLUSIVE */))
+        host_set_mouse_exclusive(acquired), host_cursor_count(!acquired, "DirectInput");
+}
+constexpr uint32_t DISCL_FOREGROUND_ = 4u;
+// A foreground device is taken away when the program loses the focus: the next read says so once
+// (DIERR_INPUTLOST), later ones DIERR_NOTACQUIRED, until the program acquires it again in front.
+bool lost_to_background(ComObj *d) {
+    if (!d->acquired || !(d->di_coop & DISCL_FOREGROUND_) || host_app_active())
+        return false;
+    d->acquired = false;
+    d->events.clear();
+    exclusive_mouse_pointer(d, false);
+    return true;
+}
 void Device_Acquire(X86 *c) {
     ComObj *d = this_device(c);
     if (!d) {
@@ -370,7 +389,16 @@ void Device_Acquire(X86 *c) {
         com_ret(c, S_FALSE);
         return;
     }
+    if ((d->di_coop & DISCL_FOREGROUND_) && !host_app_active()) {
+        com_ret(c, DIERR_OTHERAPPHASPRIO);
+        return;
+    }
     d->acquired = true;
+    d->last_x = d->last_y = d->last_z = 0;
+    if (d->dev_type == DIDEVTYPE_MOUSE) { // nor movement made before it, on either side
+        refresh_host_input();
+        g_host_in.acc_dx = g_host_in.acc_dy = g_host_in.acc_dz = 0;
+    }
     // Acquiring resets the event stream, so the first read after acquisition
     // reports the state now rather than a backlog from before.
     d->events.clear();
@@ -378,6 +406,7 @@ void Device_Acquire(X86 *c) {
     memset(d->last_buttons, 0, sizeof d->last_buttons);
     if (is_joystick(d))
         joy_acquired(d);
+    exclusive_mouse_pointer(d, true);
     com_ret(c, DI_OK);
 }
 
@@ -393,6 +422,7 @@ void Device_Unacquire(X86 *c) {
     }
     d->acquired = false;
     d->events.clear();
+    exclusive_mouse_pointer(d, false);
     com_ret(c, DI_OK);
 }
 
@@ -403,6 +433,10 @@ void Device_GetDeviceState(X86 *c) {
     uint32_t size = arg(c, 1), out = arg(c, 2);
     if (!d || !out || !size || !gm_fits(out, size)) {
         com_ret(c, DIERR_INVALIDPARAM);
+        return;
+    }
+    if (lost_to_background(d)) {
+        com_ret(c, DIERR_INPUTLOST);
         return;
     }
     if (!d->acquired) {
@@ -473,6 +507,10 @@ void Device_GetDeviceData(X86 *c) {
         com_ret(c, DIERR_INVALIDPARAM);
         return;
     }
+    if (lost_to_background(d)) {
+        com_ret(c, DIERR_INPUTLOST);
+        return;
+    }
     if (!d->acquired) {
         com_ret(c, DIERR_NOTACQUIRED);
         return;
@@ -482,7 +520,7 @@ void Device_GetDeviceData(X86 *c) {
         // reports this rather than silently returning nothing.
         log_once("dinput.nobuffer", "dinput: GetDeviceData on a device with DIPROP_BUFFERSIZE 0");
         wr32(inout, 0);
-        com_ret(c, DIERR_NOTACQUIRED);
+        com_ret(c, DIERR_NOTBUFFERED);
         return;
     }
     if (is_joystick(d)) {
@@ -531,7 +569,10 @@ void Device_GetDeviceData(X86 *c) {
     wr32(inout, n);
     if (!peek && n)
         d->events.erase(d->events.begin(), d->events.begin() + (ptrdiff_t)n);
-    com_ret(c, DI_OK);
+    const bool lost = d->events_lost;
+    if (!peek)
+        d->events_lost = false;
+    com_ret(c, lost ? S_FALSE /* DI_BUFFEROVERFLOW */ : DI_OK);
 }
 
 void Device_SetDataFormat(X86 *c) {
@@ -584,7 +625,13 @@ void Device_SetCooperativeLevel(X86 *c) {
         com_ret(c, DIERR_INVALIDPARAM);
         return;
     }
+    if (d->acquired) {
+        com_ret(c, DIERR_ACQUIRED);
+        return;
+    }
     d->di_coop = arg(c, 2);
+    if (recomp_env("TRACE_POINTER"))
+        LOGW("dinput: SetCooperativeLevel(%x) on device type %u", d->di_coop, d->dev_type);
     com_ret(c, DI_OK);
 }
 
@@ -667,6 +714,10 @@ void Device_Poll(X86 *c) {
     ComObj *d = this_device(c);
     if (!d) {
         com_ret(c, DIERR_INVALIDPARAM);
+        return;
+    }
+    if (lost_to_background(d)) {
+        com_ret(c, DIERR_INPUTLOST);
         return;
     }
     if (!d->acquired) {
@@ -1058,6 +1109,15 @@ const ImportShim g_dinput_exports[] = {
 
 } // namespace
 
+// The last Release: an acquired device lets go of the pointer, and its event is forgotten.
+static void device_destroy(ComObj *d) {
+    if (d->acquired) {
+        d->acquired = false;
+        exclusive_mouse_pointer(d, false);
+    }
+    dinput_set_notify(d->id, 0);
+}
+
 extern "C" void dinput_discard_mouse_motion(uint32_t device) {
     ComObj *mouse = device ? com_this(device) : nullptr;
     if (!mouse || mouse->kind != K_DIDEVICE || mouse->dev_type != DIDEVTYPE_MOUSE)
@@ -1118,6 +1178,7 @@ void dinput_register() {
                std::size(g_didevice));
 
     com_bind(IF_DINPUT, K_DINPUT);
+    com_set_destructor(K_DIDEVICE, device_destroy);
     com_bind(IF_DINPUTDEVICE, K_DIDEVICE);
     com_define(IF_DINPUT8, "DINPUT8.dll", "IDirectInput8A", g_dinput8, std::size(g_dinput8));
     com_define(IF_DINPUTDEVICE8, "DINPUT8.dll", "IDirectInputDevice8A", g_didevice8,

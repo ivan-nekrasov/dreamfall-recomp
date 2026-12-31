@@ -12,6 +12,8 @@
 // IAT addresses the loader patched stay valid and no runtime file needs to
 // change. Registering twice is harmless.
 #pragma once
+#include <stdint.h>
+void d3d9_note_video_copy(uint32_t address); // d3d9.cpp: a movie frame is being written here
 #include "../runtime/guest.h"
 #include <stdio.h>
 

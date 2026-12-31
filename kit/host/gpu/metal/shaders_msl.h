@@ -52,7 +52,19 @@ fragment float4 compositor_hdr_fragment(Varying v [[stage_in]],
     float4 c=tex.sample(nearest,v.uv);
     const float mask=c.a;
     if(q.opaque) c.a=1;
-    if(h.mode>1.5) return c;
+    if(h.mode>1.5) {
+        if(q.pad==1) { // the game's gamma ramp works on the encoded values up to white
+            const float3 low=min(c.rgb,1.0);
+            const float3 v=select(1.055*pow(low,1.0/2.4)-0.055,low*12.92,low<=0.0031308);
+            const float3 x=saturate(v)*16.0;
+            const uint3 i=min(uint3(x),uint3(15));
+            const float3 f=x-float3(i);
+            const float3 g=float3(mix(q.gamma[i.r].r,q.gamma[i.r+1].r,f.r),mix(q.gamma[i.g].g,q.gamma[i.g+1].g,f.g),
+                                  mix(q.gamma[i.b].b,q.gamma[i.b+1].b,f.b));
+            c.rgb=hdr_decode(g)*max(c.rgb,1.0);
+        }
+        return c;
+    }
     float3 lin=hdr_decode(c.rgb);
     if(h.mode>0.5 && mask>0.5 && h.headroom>1.0) {
         const float L=dot(lin,float3(0.2126,0.7152,0.0722));

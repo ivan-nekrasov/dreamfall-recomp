@@ -269,6 +269,7 @@ void recomp_unknown_call(X86 *c, uint32_t target) {
 // are left untouched.
 void recomp_div_error(X86 *c, uint32_t addr) {
     LOGW("divide error at %08x (EAX=%08x EDX=%08x)", addr, c->r[R_EAX], c->r[R_EDX]);
+    recomp_seh_raise(c, 0xc0000094u /* STATUS_INTEGER_DIVIDE_BY_ZERO */, 0, 0, 0); // a handler may take it
 }
 
 // A read or a write through a pointer in the first 64 KB. Windows maps

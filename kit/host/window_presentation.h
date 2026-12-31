@@ -15,10 +15,23 @@ struct HostRect {
 // this slightly inset travel area back onto every game pixel, including the
 // outermost row/column used by edge scrolling. Reach the last pixel one point
 // before the far clip boundary, independent of fractional boundary rounding.
-inline HostRect host_pointer_confinement_rect(HostRect bounds) {
+// A window keeps a margin where its edge can be taken for resizing; a full screen has none.
+inline HostRect host_pointer_confinement_rect(HostRect bounds, bool fullscreen = false) {
+    if (fullscreen)
+        return bounds;
     if (bounds.w <= 10 || bounds.h <= 10)
         return {};
     return {bounds.x + 4, bounds.y + 4, bounds.w - 8, bounds.h - 8};
+}
+// The presenter's beat for a display period: the frame limit when the display refreshes at a whole multiple of it.
+inline double host_pacing_period(double display, int cap) {
+    if (!(display > 0))
+        return 1.0 / 60;
+    if (cap <= 0) // no limit: the game's own pace, every refresh is offered
+        return display;
+    const double content = 1.0 / cap;
+    const double k = std::floor(content / display + 0.5);
+    return k >= 2 && std::fabs(k * display - content) < 0.0005 ? k * display : display;
 }
 inline int host_confined_pointer_pixel(double point, double origin, double extent, int pixels,
                                        bool flip = false) {

@@ -58,9 +58,6 @@ void di_put_wide(uint32_t at, const char *name, uint32_t units) {
 
 namespace {
 
-// Shown by games that name the device, for example on a controls screen.
-const char *const kPadName = "Controller";
-
 // The object GUIDs of dinput.h: GUID_XAxis and friends share everything but
 // their first dword.
 JoyObject make_object(uint32_t data1, uint32_t ofs, uint32_t type, const char *name) {
@@ -424,9 +421,9 @@ void joy_write_device_instance(uint32_t at, uint32_t size, bool wide, uint32_t d
         if (size < name_at + name_bytes)
             continue;
         if (wide)
-            di_put_wide(at + name_at, kPadName, units);
+            di_put_wide(at + name_at, host_pad_native_name(), units);
         else
-            gm_put_str(at + name_at, kPadName, units);
+            gm_put_str(at + name_at, host_pad_native_name(), units);
     }
     if (size >= usage_page + 4) {
         wr16(at + usage_page, kPageGenericDesktop);

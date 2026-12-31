@@ -35,6 +35,7 @@ int host_d9_active(void);
 // (Re)creates the mirror; contents are undefined until uploaded or drawn.
 void host_d9_texture_define(const HostD9TextureDesc *desc);
 void host_d9_texture_drop(uint32_t id);
+void host_d9_texture_video(uint32_t id); // the level just uploaded is a movie frame
 // One face/level from the shim's bytes, in the texture's D3DFORMAT.
 // For a volume, face is the Z slice at this mip level. Upload completes before
 // returning, so the caller may reuse the source bytes for the next slice.
@@ -115,6 +116,9 @@ typedef struct HostD9Draw {
     // Inline so the render queue retains values from this draw, not a later
     // mutation of the device's constants. Nonzero is true, as with D3D BOOL.
     int32_t vbool[16], pbool[16];
+    uint32_t clip_planes; // D3DRS_CLIPPLANEENABLE; plane 0 only, in clip space (Metal only)
+    float clip_plane[4];
+    uint32_t fog_from_w; // table fog reads w (a perspective projection is set) rather than z
 
     const uint8_t *decl; // D3DVERTEXELEMENT9 records, ending with the 0xff stream
     uint32_t decl_size;
@@ -138,6 +142,7 @@ typedef struct HostD9Draw {
     const uint32_t *render_state;    // 256, D3DRENDERSTATETYPE
     const uint8_t *render_state_set; // 256 flags: the game set it
     uint32_t projected_mask;         // stages with D3DTTFF_PROJECTED
+    float bump[8][4];                // D3DTSS_BUMPENVMAT00, 01, 10, 11 per stage (texbem)
     // Nonzero: the three state tables above are unchanged for as long as this
     // is, so a host may reuse its copy from an earlier draw with the same value.
     uint64_t state_version;

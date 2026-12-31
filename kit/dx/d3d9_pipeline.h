@@ -36,9 +36,13 @@ struct D9ShaderBytes {
 struct D9Pipeline {
     D9ShaderBytes vs, ps;                   // bound shader bytecode, empty for none
     uint64_t vs_key = 0, ps_key = 0;        // d9sh::code_key of each, 0 for none
+    uint32_t vs_object = 0, ps_object = 0;  // the shader objects SetVertexShader/SetPixelShader bound
+    uint32_t fvf = 0;                       // the last SetFVF, 0 after SetVertexDeclaration
     float vconst[256][4] = {};              // vertex shader float registers
     float pconst[32][4] = {};               // pixel shader float registers
     int32_t vbool[16] = {}, pbool[16] = {}; // shader Boolean registers (D3D BOOL)
+    int32_t vint[16][4] = {}, pint[16][4] = {}; // integer registers: kept, read by no shader translated yet
+    float clip_plane[6][4] = {};
     // Test75: the effect (COM id) and shader (code key) whose constants the float and Boolean registers
     // of each stage hold, and the D3DX parameter stamp of that bind. The next CommitChanges of the same
     // effect and shader rewrites only the parameters written after it. A device constant setter clears
@@ -68,6 +72,7 @@ struct D9Pipeline {
     bool viewport_set = false;          // false: the whole render target
     float transform[32][16] = {};       // D3DTS_* below 24; WORLD..WORLD3 at 24-27
     uint32_t tss[8][33] = {};           // texture stage states
+    float material[17] = {};            // D3DMATERIAL9: diffuse, ambient, specular, emissive, power
     // What the device draws from and into, by object id.
     struct Stream {
         uint32_t vb = 0, offset = 0, stride = 0;
@@ -87,6 +92,8 @@ struct D9Pipeline {
             memcpy(&b, &x, 4);
             return b;
         };
+        for (auto &m : transform) // every transform starts as the identity
+            m[0] = m[5] = m[10] = m[15] = 1.0f;
         rs[8] = 3;                    // FILLMODE solid
         rs[9] = 2;                    // SHADEMODE gouraud
         rs[14] = 1;                   // ZWRITEENABLE
@@ -112,6 +119,7 @@ struct D9Pipeline {
         rs[154] = f(1.0f);                 // POINTSIZE
         rs[155] = f(1.0f);                 // POINTSIZE_MIN
         rs[158] = f(1.0f);                 // POINTSCALE_A
+        rs[161] = 1;                       // MULTISAMPLEANTIALIAS
         rs[162] = 0xffffffffu;             // MULTISAMPLEMASK
         rs[166] = f(64.0f);                // POINTSIZE_MAX
         rs[168] = 0xf;                     // COLORWRITEENABLE
@@ -139,6 +147,7 @@ struct D9Pipeline {
             tss[i][5] = 2;
             tss[i][6] = 1;
             tss[i][11] = (uint32_t)i; // TEXCOORDINDEX
+            tss[i][26] = tss[i][27] = tss[i][28] = 1; // COLORARG0, ALPHAARG0, RESULTARG current
         }
     }
 };

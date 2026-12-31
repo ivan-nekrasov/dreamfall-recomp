@@ -42,6 +42,8 @@ function(pop_mac_bundle target)
   endif()
   set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS
     ${POP_ROOT}/tools/recomp/finish_bundle.py)
+  file(GLOB_RECURSE core_manifests CONFIGURE_DEPENDS ${RECOMP_GAME_DIR}/mods/core/*.toml) # finish_bundle installs them
+  set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS ${core_manifests})
   add_custom_command(TARGET ${target} POST_BUILD
     COMMAND ${Python3_EXECUTABLE} ${POP_ROOT}/tools/recomp/finish_bundle.py
             --bundle ${POP_BUILD_DIR}/${RECOMP_APP_NAME}.app

@@ -10,6 +10,8 @@
     <string>@RECOMP_BUNDLE_ID@</string>
     <key>CFBundleExecutable</key>
     <string>@RECOMP_APP_NAME@</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleVersion</key>

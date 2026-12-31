@@ -54,6 +54,8 @@
 #include "../../runtime/win32.h"
 
 #include <SDL3/SDL.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <SDL3/SDL_main.h> // on iOS this supplies the UIKit entry point and renames main
 #ifdef __EMSCRIPTEN__
 #include "../gpu/d3d9_backend.h"
@@ -227,7 +229,7 @@ void note_screen_size() {
     if (w <= 0 || h <= 0)
         return;
     int fh = h;
-    if (host_mac_safe_top_points) {
+    if (host_mac_safe_top_points && !RECOMP_UNDER_NOTCH) {
         SDL_DisplayID d = g_window ? SDL_GetDisplayForWindow(g_window) : SDL_GetPrimaryDisplay();
         const SDL_DisplayMode *m = SDL_GetDesktopDisplayMode(d);
         const double density = m && m->pixel_density > 0 ? m->pixel_density : 1.0;
@@ -334,7 +336,7 @@ PointRect game_rect_points() {
 // below and applied from pump(), which runs on a thread that holds the baton.
 // ---------------------------------------------------------------------------
 struct PendingInput {
-    enum Kind { MOTION, BUTTON, WHEEL, KEY, MODIFIERS, FOCUS, RELEASE_CAPTURE, PLACE } kind;
+    enum Kind { MOTION, BUTTON, WHEEL, KEY, MODIFIERS, FOCUS, RELEASE_CAPTURE, PLACE, RELATIVE, SEED } kind;
     int32_t x = 0, y = 0, dz = 0;
     double dx = 0, dy = 0; // Drawable deltas preserve subpixel motion in the queue.
     int drawable_w = 0, drawable_h = 0;
@@ -442,8 +444,11 @@ void deliver_pending_input() {
 // The platform half of pointer capture. The policy and the arithmetic are in
 // input_gate.cpp, where they can be tested without a window; what is left here
 // is what only a window can do: hide and confine the associated system cursor.
-// Window positions remain the motion source in both capture states.
+// Window positions are the motion source in both capture states, except while the game holds the mouse
+// exclusively and shows no pointer (host_mouse_relative_wanted): then the mouse's own movement is.
 // ---------------------------------------------------------------------------
+bool g_relative = false;           // SDL's relative mode is on
+bool g_confinement_stale = false;  // the window changed after the pointer was confined to it
 bool g_pointer_hidden = false;
 // Test80 (test report: the arrow sat in the middle of the picture while racing with the controller):
 // the OS cursor also hides itself while the pointer is idle - 2.5 s after the last real mouse or trackpad
@@ -451,8 +456,12 @@ bool g_pointer_hidden = false;
 // settings page (which is navigated with a real cursor) is up. g_os_cursor_hidden is what SDL was told.
 bool g_idle_hidden = false, g_os_cursor_hidden = false;
 uint64_t g_pointer_active_ms = 0;
+// The game shows a hardware cursor of its own: the system pointer is then what it draws, so only the
+// game takes it away, as on Windows: with the device's ShowCursor or with user32's, whose count hides
+// every cursor below zero. Capture still confines it.
+bool g_image_cursor_up = false;
 void reconcile_os_cursor() {
-    const bool hide = g_pointer_hidden || g_idle_hidden;
+    const bool hide = g_image_cursor_up ? g_focused && !host_cursor_visible() && !mods_page_visible() && !mods_controls_editing() : (g_pointer_hidden || g_idle_hidden);
     if (hide == g_os_cursor_hidden)
         return;
     if (hide)
@@ -483,7 +492,55 @@ void apply_pointer_capture(bool want) {
         update_platform_pointer_capture();
 }
 
+// The game's own hardware cursor (host_api.h). The images arrive on a guest thread; the cursor is
+// made here, on the window's.
+std::mutex g_image_cursor_lock;
+struct {
+    std::vector<uint8_t> rgba;
+    int w = 0, h = 0, hot_x = 0, hot_y = 0, mode_w = 0;
+    bool show = false, changed = false;
+} g_image_cursor;
+void apply_image_cursor() {
+    static SDL_Cursor *made = nullptr;
+    static int made_width = 0;
+    std::lock_guard<std::mutex> lock(g_image_cursor_lock);
+    int window_w = 0;
+    if (g_window)
+        SDL_GetWindowSize(g_window, &window_w, nullptr);
+    if (!g_image_cursor.changed && window_w == made_width)
+        return;
+    g_image_cursor.changed = false;
+    made_width = window_w;
+    SDL_Cursor *next = nullptr;
+    if (g_image_cursor.show && g_image_cursor.w > 0 && window_w > 0 && g_image_cursor.mode_w > 0) {
+        // As large as the display mode would make it, but never too small to see.
+        const double scale = std::clamp(double(window_w) / g_image_cursor.mode_w, 0.6, 3.0);
+        SDL_Surface *source = SDL_CreateSurfaceFrom(g_image_cursor.w, g_image_cursor.h, SDL_PIXELFORMAT_RGBA32,
+                                                    g_image_cursor.rgba.data(), g_image_cursor.w * 4);
+        const int w = int(g_image_cursor.w * scale + 0.5), h = int(g_image_cursor.h * scale + 0.5);
+        SDL_Surface *base = source ? SDL_ScaleSurface(source, w, h, SDL_SCALEMODE_LINEAR) : nullptr;
+        SDL_Surface *twice = source ? SDL_ScaleSurface(source, 2 * w, 2 * h, SDL_SCALEMODE_LINEAR) : nullptr;
+        if (base && twice)
+            SDL_AddSurfaceAlternateImage(base, twice); // for a Retina screen
+        if (base)
+            next = SDL_CreateColorCursor(base, int(g_image_cursor.hot_x * scale), int(g_image_cursor.hot_y * scale));
+        SDL_DestroySurface(twice);
+        SDL_DestroySurface(base);
+        SDL_DestroySurface(source);
+    }
+    SDL_SetCursor(next ? next : SDL_GetDefaultCursor());
+    if (made)
+        SDL_DestroyCursor(made);
+    made = next;
+    g_image_cursor_up = next != nullptr;
+    reconcile_os_cursor();
+    fprintf(stderr, "[host] cursor: %s\n", next ? "drawn by the system for the game" : "back to the game's own drawing");
+}
+
 void update_idle_cursor() {
+    apply_image_cursor();
+    if (g_image_cursor_up)
+        reconcile_os_cursor(); // user32's count changes on a guest thread
     const bool idle = SDL_GetTicks() - g_pointer_active_ms > 2500;
     // Only once the game shows its own picture: over a launcher or settings form it draws no cursor of its own.
     // Test128: a Direct3D 9 game (NFSMW) never has a DirectDraw primary, so the arrow never hid; the GPU renderer
@@ -543,6 +600,32 @@ bool pointer_capture_wanted() {
     return true;
 }
 
+void sample_captured_pointer();
+// Move the system pointer to where the game has its own: after SetCursorPos, and when the pointer comes back.
+void place_pointer_for_game() {
+    int32_t gx, gy;
+    host_cursor_client_pos(&gx, &gy);
+    int bw, bh, dw, dh;
+    window_sizes(&bw, &bh, &dw, &dh);
+    double px, py;
+    // The layout knows the size the game draws at; a Direct3D 9 game never changes the display mode (g_mode_w).
+    if (dw <= 0 || dh <= 0 || !host_gate_guest_to_drawable(gx, gy, &px, &py))
+        return;
+    px = px * bw / dw;
+    py = py * bh / dh;
+    SDL_WarpMouseInWindow(g_window, float(px), float(py));
+    if (recomp_env("TRACE_POINTER"))
+        fprintf(stderr, "[pointer] placed at the game's %d,%d: %.0f,%.0f points\n", gx, gy, px, py);
+    PendingInput e;
+    e.kind = PendingInput::SEED; // the jump is not mouse movement
+    view_point_to_drawable(px, py, &e.x, &e.y, &e.drawable_w, &e.drawable_h);
+    g_pointer_sample_valid = true;
+    g_pointer_sample_x = e.x;
+    g_pointer_sample_y = e.y;
+    g_pointer_sample_w = e.drawable_w;
+    g_pointer_sample_h = e.drawable_h;
+    queue_or_apply(e);
+}
 void update_platform_pointer_capture() {
     const bool want = g_platform_capture_requested && pointer_capture_wanted() &&
                       !g_close_requested && !g_fullscreen_transition;
@@ -563,21 +646,50 @@ void update_platform_pointer_capture() {
     int bw, bh, dw, dh;
     window_sizes(&bw, &bh, &dw, &dh);
     HostRect rect = host_pointer_confinement_wanted(want, g_window_mode) && g_window
-                        ? host_pointer_confinement_rect({0, 0, double(bw), double(bh)})
+                        ? host_pointer_confinement_rect({0, 0, double(bw), double(bh)}, window_fullscreen())
                         : HostRect{};
+    const bool relative = want && g_window && host_mouse_relative_wanted();
+    // Cocoa takes the rectangle against the window as it is at that moment, and SDL ignores an unchanged one:
+    // set again after the window or the mode has changed.
+    if (g_window && !rect.empty() && (g_confinement_stale || (g_relative && !relative))) {
+        SDL_SetWindowMouseRect(g_window, nullptr);
+        g_pointer_confinement = HostRect{};
+    }
+    g_confinement_stale = false;
     if (g_window && (rect.x != g_pointer_confinement.x || rect.y != g_pointer_confinement.y ||
                      rect.w != g_pointer_confinement.w || rect.h != g_pointer_confinement.h)) {
         if (rect.empty())
             SDL_SetWindowMouseRect(g_window, nullptr);
         else {
+            // A window over the only screen needs no fence, and macOS goes on using the one it was given while the
+            // window was still small, whatever is set later.
+            int displays = 0;
+            SDL_free(SDL_GetDisplays(&displays));
             SDL_Rect clip{int(rect.x), int(rect.y), int(rect.w), int(rect.h)};
-            SDL_SetWindowMouseRect(g_window, &clip);
+            SDL_SetWindowMouseRect(g_window, window_fullscreen() && displays == 1 ? nullptr : &clip);
         }
         fprintf(stderr, "[host] pointer confinement: %.1f,%.1f %.1fx%.1f points (window mode %d)\n",
                 rect.x, rect.y, rect.w, rect.h, g_window_mode);
         g_pointer_confinement = rect;
         g_pointer_sample_valid = false;
     }
+    if (relative != g_relative) {
+        if (relative)
+            sample_captured_pointer(); // the pointer stays here for the game
+        if (g_window && SDL_SetWindowRelativeMouseMode(g_window, relative)) {
+            g_relative = relative;
+            fprintf(stderr, "[host] mouse: %s\n", relative ? "its own movement, the pointer is hidden" : "the pointer");
+            if (!relative && want)
+                place_pointer_for_game();
+        }
+    }
+    int32_t x, y;
+    static uint32_t moves_seen = 0;
+    const uint32_t moves = host_cursor_client_pos(&x, &y);
+    if (want && !relative && moves != moves_seen)
+        place_pointer_for_game();
+    if (!relative && (want || !window_focused())) // while Escape is held the request waits
+        moves_seen = moves;
 }
 
 bool window_has_resize_edges() {
@@ -658,7 +770,7 @@ bool pointer_in_window_points(double *px, double *py) {
 }
 
 void sample_captured_pointer() {
-    if (g_pointer_confinement.empty())
+    if (g_pointer_confinement.empty() || g_relative)
         return;
     double px, py;
     if (!pointer_in_window_points(&px, &py))
@@ -681,6 +793,8 @@ void sample_captured_pointer() {
 // points: a hardware pointer stops at their inner side.
 void system_strip_insets(double *top, double *bottom) {
     *top = *bottom = 0;
+    if (RECOMP_UNDER_NOTCH)
+        return; // the picture and the pointer reach the edge
     int w = 0, h = 0;
     SDL_Rect safe{};
     if (!g_window || !SDL_GetWindowSafeArea(g_window, &safe))
@@ -698,6 +812,14 @@ void handle_mouse_move(const SDL_MouseMotionEvent &motion) {
     // the kTouchPlaceEvent handler below instead, in window points.
     if (motion.which != SDL_TOUCH_MOUSEID)
         controls::host_pointer_moved(motion.x, motion.y);
+    if (g_relative) {
+        PendingInput r;
+        r.kind = PendingInput::RELATIVE;
+        r.dx = motion.xrel;
+        r.dy = motion.yrel;
+        queue_or_apply(r);
+        return;
+    }
     PendingInput e;
     e.kind = PendingInput::MOTION;
     // A pointer resting against a system strip means the edge behind it.
@@ -792,6 +914,12 @@ void handle_button(const SDL_MouseButtonEvent &event, int button, bool down) {
     e.inside = event.x >= 0 && event.y >= 0 && event.x < bw && event.y < bh;
     e.edge = window_has_resize_edges() && host_pointer_at_resize_edge(event.x, event.y, bw, bh, 8);
     view_point_to_drawable(event.x, event.y, &e.x, &e.y, &e.drawable_w, &e.drawable_h);
+    if (g_relative && g_pointer_sample_valid) { // a click where the hidden pointer stands
+        e.x = g_pointer_sample_x;
+        e.y = g_pointer_sample_y;
+        e.inside = true;
+        e.edge = false;
+    }
     queue_or_apply(e);
 }
 
@@ -924,6 +1052,22 @@ void apply_input(const PendingInput &e) {
     case PendingInput::PLACE:
         host_gate_pointer_place(e.x, e.y);
         break;
+    case PendingInput::RELATIVE: {
+        static double rest_x = 0, rest_y = 0;
+        rest_x += e.dx;
+        rest_y += e.dy;
+        const int32_t dx = int32_t(std::trunc(rest_x)), dy = int32_t(std::trunc(rest_y));
+        rest_x -= dx;
+        rest_y -= dy;
+        if (dx || dy)
+            host_input_relative(dx, dy);
+        break;
+    }
+    case PendingInput::SEED: {
+        int32_t dx, dy;
+        host_gate_window_pointer(e.x, e.y, &dx, &dy);
+        break;
+    }
     }
 }
 
@@ -938,6 +1082,8 @@ void apply_focus(bool focused, uint32_t modifier_flags) {
     // the gain would leave the guest believing it is in the background.
     focused = g_focused;
     recomp_media_focus(focused ? 1 : 0);
+    host_set_app_active(focused);
+    dsound_focus_changed();
     post(WM_ACTIVATEAPP_, focused ? 1 : 0, 0);
     post(WM_ACTIVATE_, focused ? 1 : 0, 0);
     post(focused ? WM_SETFOCUS_ : WM_KILLFOCUS_, 0, 0);
@@ -1196,6 +1342,17 @@ std::string audio_device_name(SDL_AudioDeviceID id) {
     const char *n = SDL_GetAudioDeviceName(id);
     return n ? n : "";
 }
+// The detached waits below touch the output only through this: never once it is being closed, and closing waits for
+// one that is at it.
+std::mutex g_audio_gate;
+bool g_audio_done = false;
+template <class F> bool while_audio_lives(F work) {
+    std::lock_guard<std::mutex> lock(g_audio_gate);
+    if (g_audio_done)
+        return false;
+    work();
+    return true;
+}
 void note_audio_device_event(uint32_t type, SDL_AudioDeviceID which) {
     if (type == SDL_EVENT_AUDIO_DEVICE_REMOVED) {
         auto it = g_audio_device_names.find(which);
@@ -1226,13 +1383,14 @@ void note_audio_device_event(uint32_t type, SDL_AudioDeviceID which) {
             bool back = false;
             for (int i = 0; i < 60 && !back; ++i) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(250));
-                back = audio_device_name(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK) == name;
+                if (!while_audio_lives([&] { back = audio_device_name(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK) == name; }))
+                    return; // the program is ending
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(1000));
             if (!back)
                 printf("[host] audio: '%s' is not the system output after 15 s; reopening on the current output\n",
                        name.c_str());
-            host_audio_restart_output("the output device came back (sleep/wake or the TV reconnected)");
+            while_audio_lives([] { host_audio_restart_output("the output device came back (sleep/wake or the TV reconnected)"); });
         }).detach();
         // The returned device is the output from here on. Not the momentary system default: on wake that is the
         // built-in speakers, and remembering it lost the second sleep (an RC4 test session).
@@ -1251,7 +1409,7 @@ void audio_service_restarted() {
         printf("[host] audio: the macOS audio service restarted; the output reopens\n");
         fflush(stdout);
         std::this_thread::sleep_for(std::chrono::milliseconds(2000));
-        host_audio_restart_output("the macOS audio service restarted");
+        while_audio_lives([] { host_audio_restart_output("the macOS audio service restarted"); });
     }).detach();
 }
 } // namespace
@@ -1342,9 +1500,11 @@ void handle_event(const SDL_Event &event) {
     case SDL_EVENT_WINDOW_FOCUS_GAINED:
         trace_state("focus gained");
         note_focus(true);
+        g_confinement_stale = true;
         break;
     case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
     case SDL_EVENT_WINDOW_RESIZED:
+        g_confinement_stale = true;
         note_screen_size();
         post_drawable_size();
         break;
@@ -1380,6 +1540,7 @@ void handle_event(const SDL_Event &event) {
         }
         g_fullscreen_transition = false;
         g_window_mode = 2;
+        g_confinement_stale = true;
         note_screen_size();
         post_drawable_size();
         update_platform_pointer_capture();
@@ -1720,6 +1881,87 @@ bool on_host_thread() {
 
 // One turn of the host's event loop, called from inside guest code.
 //
+// RECOMP_APP_SCRIPT=<file>, for tests of the real window: lines of "<milliseconds> key ESCAPE", "<ms> click X Y"
+// and "<ms> move X Y" (window points) and "<ms> report", which logs where everybody thinks the pointer is.
+extern "C" void host_mac_pointer_report(void *window, char *out, int size);
+extern "C" int host_mac_post_move(double x, double y);
+void app_script_tick() {
+    struct Step {
+        uint64_t at;
+        std::string what, key;
+        float x = 0, y = 0;
+        bool up = false;
+    };
+    static std::vector<Step> steps;
+    static size_t next = 0;
+    static const bool loaded = [] {
+        const char *path = recomp_env("APP_SCRIPT");
+        FILE *f = path ? fopen(path, "r") : nullptr;
+        char line[256];
+        while (f && fgets(line, sizeof line, f)) {
+            Step s;
+            char what[16] = {}, a[32] = {}, b[32] = {};
+            unsigned long long at = 0;
+            if (sscanf(line, "%llu %15s %31s %31s", &at, what, a, b) < 2)
+                continue;
+            s.at = at;
+            s.what = what;
+            s.key = a;
+            s.x = float(atof(a));
+            s.y = float(atof(b));
+            steps.push_back(s);
+            if (s.what == "key" || s.what == "click") {
+                s.up = true;
+                s.at += 100;
+                steps.push_back(s);
+            }
+        }
+        if (f)
+            fclose(f);
+        return !steps.empty();
+    }();
+    if (!loaded || next >= steps.size() || !g_window || SDL_GetTicks() < steps[next].at)
+        return;
+    const Step s = steps[next++];
+    SDL_Event e{};
+    if (s.what == "key") {
+        e.type = s.up ? SDL_EVENT_KEY_UP : SDL_EVENT_KEY_DOWN;
+        e.key.windowID = SDL_GetWindowID(g_window);
+        e.key.scancode = SDL_GetScancodeFromName(s.key.c_str());
+        e.key.key = SDL_GetKeyFromScancode(e.key.scancode, SDL_KMOD_NONE, false);
+        e.key.down = !s.up;
+        SDL_PushEvent(&e);
+    } else if (s.what == "click") {
+        e.type = s.up ? SDL_EVENT_MOUSE_BUTTON_UP : SDL_EVENT_MOUSE_BUTTON_DOWN;
+        e.button.windowID = SDL_GetWindowID(g_window);
+        e.button.button = SDL_BUTTON_LEFT;
+        e.button.down = !s.up;
+        e.button.x = s.x;
+        e.button.y = s.y;
+        if (!s.up)
+            SDL_WarpMouseInWindow(g_window, s.x, s.y);
+        SDL_PushEvent(&e);
+    } else {
+        int posted = -1;
+#ifdef __APPLE__
+        if (s.what == "move")
+            posted = host_mac_post_move(s.x, s.y);
+#endif
+        float mx = 0, my = 0;
+        SDL_GetGlobalMouseState(&mx, &my);
+        int32_t gx = 0, gy = 0;
+        host_cursor_client_pos(&gx, &gy);
+        char native[256] = {};
+#ifdef __APPLE__
+        host_mac_pointer_report(SDL_GetPointerProperty(SDL_GetWindowProperties(g_window),
+                                                       SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr), native, sizeof native);
+#endif
+        const PointRect r = game_rect_points();
+        fprintf(stderr, "[script] %llu %s %.0f,%.0f posted %d: system pointer %.0f,%.0f; the game's %d,%d of %dx%d; picture %.0f,%.0f %.0fx%.0f; relative %d; %s\n",
+                (unsigned long long)s.at, s.what.c_str(), s.x, s.y, posted, mx, my, gx, gy, g_mode_w, g_mode_h, r.x, r.y, r.w, r.h,
+                int(g_relative), native);
+    }
+}
 // The tick can arrive on any guest thread: the runtime's cooperative scheduler
 // hands the baton to real pthreads and whichever one holds it reads the clock.
 // The window belongs to the thread that called boot_run, so a tick on any
@@ -1738,6 +1980,7 @@ void pump() {
     after_events();
     update_idle_cursor();
     host_gate_pointer_tick();
+    app_script_tick();
     host_menu_glass_tick(g_window);
     host_perf_glass_tick(g_window); // after the menu's: its container stays on top
 }
@@ -2025,6 +2268,20 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
+#ifdef __APPLE__
+    if (!host_layout().developer) { // opened from the Finder: what is said goes into a file beside the profile
+        struct stat out, null;
+        if (fstat(1, &out) == 0 && stat("/dev/null", &null) == 0 && out.st_rdev == null.st_rdev) {
+            const std::string log = host_layout().profile_dir + "/last-run.log";
+            rename(log.c_str(), (host_layout().profile_dir + "/previous-run.log").c_str());
+            if (freopen(log.c_str(), "w", stdout))
+                dup2(1, 2);
+        }
+    }
+#endif
+    // Shaders and pipelines seen once are compiled at the start from then on, not when a scene first shows them.
+    if (!recomp_env("D3D9_SHADER_WARM_DIR"))
+        os_setenv("RECOMP_D3D9_SHADER_WARM_DIR", (host_layout().profile_dir + "/shaders").c_str());
     std::string game_error;
 #ifdef __ANDROID__
     platform_ui_init_hints(); // stdout and stderr reach logcat from here on
@@ -2277,6 +2534,10 @@ int main(int argc, char **argv) {
     SDL_DestroyWindow(g_window);
     // The audio device goes before the SDL it runs on, not in the exit
     // handlers after it: there its stream is destroyed through a freed mutex.
+    {
+        std::lock_guard<std::mutex> lock(g_audio_gate);
+        g_audio_done = true;
+    }
     host_audio_shutdown();
     SDL_Quit();
     platform_ui_process_exit(0);
@@ -2290,4 +2551,26 @@ extern "C" int host_display_screen_size(int *w, int *h) {
     // Never a portrait screen: the game's image goes above the controls.
     host_landscape_screen_size(sw, sh, w, h);
     return 1;
+}
+
+extern "C" void host_cursor_image(const uint8_t *rgba, int w, int h, int hot_x, int hot_y, int mode_w) {
+    std::lock_guard<std::mutex> lock(g_image_cursor_lock);
+    // A game may set the same cursor again and again; only a different one needs making.
+    if (g_image_cursor.w == w && g_image_cursor.h == h && g_image_cursor.hot_x == hot_x &&
+        g_image_cursor.hot_y == hot_y && g_image_cursor.mode_w == mode_w &&
+        g_image_cursor.rgba.size() == size_t(w) * h * 4 &&
+        std::equal(g_image_cursor.rgba.begin(), g_image_cursor.rgba.end(), rgba))
+        return;
+    g_image_cursor.rgba.assign(rgba, rgba + size_t(w) * h * 4);
+    g_image_cursor.w = w;
+    g_image_cursor.h = h;
+    g_image_cursor.hot_x = hot_x;
+    g_image_cursor.hot_y = hot_y;
+    g_image_cursor.mode_w = mode_w;
+    g_image_cursor.changed = true;
+}
+extern "C" void host_cursor_show(int on) {
+    std::lock_guard<std::mutex> lock(g_image_cursor_lock);
+    g_image_cursor.changed |= g_image_cursor.show != (on != 0);
+    g_image_cursor.show = on != 0;
 }

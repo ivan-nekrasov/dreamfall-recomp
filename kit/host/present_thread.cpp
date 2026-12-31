@@ -37,6 +37,7 @@ extern "C" void host_audio_restart_output(const char *why); // weak default: run
 #include <set>
 #include <thread>
 #include "../platform/os.h"
+#include "window_presentation.h"
 
 namespace {
 // Test78: the presenter paces at the game's frame rate when the display refreshes at a
@@ -47,16 +48,7 @@ namespace {
 // 60), every new frame stayed 16.7 ms. The game's rate is the frame limit (40/60/120) or 60 when it is
 // off, the simulation rate. RECOMP_HOST_PRESENT_DISPLAY_RATE=1 keeps display-rate pacing (A/B only).
 double pacing_period(double display) {
-    if (!(display > 0))
-        return 1.0 / 60;
-    if (recomp_env("HOST_PRESENT_DISPLAY_RATE"))
-        return display;
-    const int cap = mods_display_fps();
-    const double content = 1.0 / (cap > 0 ? cap : 60);
-    const double k = std::floor(content / display + 0.5);
-    if (k >= 2 && std::fabs(k * display - content) < 0.0005)
-        return k * display;
-    return display;
+    return host_pacing_period(display, recomp_env("HOST_PRESENT_DISPLAY_RATE") ? 0 : mods_display_fps());
 }
 } // namespace
 
@@ -298,10 +290,17 @@ struct Service : std::enable_shared_from_this<Service> {
         }
         const double strength = std::clamp(double(mods_setting_value("core.nfsmw/hdr_highlights", 60)), 0.0, 100.0) / 100;
         const double potential = device->edr_headroom(true);
-        const bool want = setting && potential > 1.05;
+        // A game whose own picture goes past white (Dreamfall's core.picture): the renderer shapes the highlights, and
+        // the display's mode is left as the owner has set it.
+        const bool own = mods_core_setting("improved", 0) && mods_core_setting("fine_colour", 0) && mods_core_setting("hdr", 0);
+        const bool want = (setting || own) && potential > 1.05;
         hdr_target = 1.0 + (potential - 1.0) * strength;
-        if (want != hdr_wanted || (setting && !want && !hdr_logged)) {
-            if (want != hdr_wanted)
+        const double own_strength = std::clamp(double(mods_core_setting("hdr_highlights", 50)), 0.0, 100.0) / 100;
+        g_host_hdr_headroom = own && want && hdr_wanted ? float(1.0 + (std::min(potential, 4.0) - 1.0) * own_strength) : 0.0f;
+        const bool exact = mods_core_setting("improved", 0) && mods_core_setting("colours", 0);
+        const bool recolour = g_host_exact_colours.exchange(exact) != exact;
+        if (want != hdr_wanted || recolour || (setting && !want && !hdr_logged)) {
+            if (want != hdr_wanted || recolour)
                 device->set_swapchain_hdr(chain, want);
             hdr_wanted = want;
             hdr_logged = true;
@@ -1047,6 +1046,7 @@ struct Service : std::enable_shared_from_this<Service> {
             hdr_poll();
             f->input.hdr_scene = out_format == gpu::Format::RGBA16F && f->hdr_scene_mask;
             f->input.hdr_headroom = float(hdr_target);
+            f->input.hdr_linear = f->staged_pixels && f->target && f->target->pixels_format == gpu::Format::RGBA16F;
             if (!reuse_composition)
                 compositor_compose(device, &f->input, out->texture, cb);
             f->composed = out;

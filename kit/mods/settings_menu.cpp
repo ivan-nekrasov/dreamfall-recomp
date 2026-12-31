@@ -325,9 +325,7 @@ MenuLine line_for(const Item &it) {
             if (row == DISPLAY_WINDOW)
                 l.help = "Window, borderless full screen or full screen.";
             else if (row == DISPLAY_FPS)
-                l.help = "The presented frame limit (60 is the default). The game itself keeps running at 60 Hz. "
-                         "120 FPS is experimental: the original game was authored around 60 Hz, and above 60 FPS "
-                         "some cinematics, vehicle poses or animations may render incorrectly.";
+                l.help = "The most frames shown in a second. \"Original\" leaves it to the game and the display.";
             else if (row == DISPLAY_OVERLAY)
                 l.help = "Frame counters or a frame-time graph in a corner (F11 cycles it too).";
         }
@@ -570,7 +568,7 @@ void request_apply() {
 void restore_defaults(bool appearance_only) {
     int n = 0;
     if (!appearance_only && mods_display_row_applies(DISPLAY_FILTERING)) {
-        set_draft(draft_key(DISPLAY_FILTERING), 0, mods_display_value(DISPLAY_FILTERING));
+        set_draft(draft_key(DISPLAY_FILTERING), RECOMP_SETTINGS_FILTERING_DEFAULT, mods_display_value(DISPLAY_FILTERING));
         ++n;
     }
     const uint32_t count = mods_settings_entry_count();

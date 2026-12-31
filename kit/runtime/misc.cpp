@@ -41,12 +41,14 @@ uint64_t now_us() {
 } // namespace
 
 namespace {
+uint64_t now_monotonic_us() {
+    return os_monotonic_ns() / 1000ull; // never set back, unlike the wall clock
+}
 uint32_t raw_host_millis() {
     if (g_time_source)
         return g_time_source();
-    if (!g_epoch_us)
-        g_epoch_us = now_us();
-    return (uint32_t)((now_us() - g_epoch_us) / 1000ull);
+    static const uint64_t epoch = now_monotonic_us();
+    return (uint32_t)((now_monotonic_us() - epoch) / 1000ull);
 }
 
 // NFSMW 3.0.4 (D-202 item 4, guest_pause.h): the guest clock hold. While held, host_millis() reads the value it had
@@ -58,7 +60,7 @@ uint32_t raw_host_millis() {
 std::mutex g_hold_m;
 std::atomic<bool> g_hold_ever{false}, g_held{false};
 std::atomic<uint32_t> g_hold_frozen{0}, g_hold_raw{0}, g_hold_off{0}, g_hold_last{0};
-std::atomic<uint64_t> g_hold_mono_us{0}, g_hold_off_us{0};
+std::atomic<uint64_t> g_hold_mono_us{0}, g_hold_off_us{0}, g_hold_last_us{0};
 
 void hold_reset() {
     std::lock_guard<std::mutex> l(g_hold_m);
@@ -70,6 +72,7 @@ void hold_reset() {
     g_hold_last.store(0);
     g_hold_mono_us.store(0);
     g_hold_off_us.store(0);
+    g_hold_last_us.store(0);
 }
 } // namespace
 
@@ -117,7 +120,11 @@ uint64_t host_guest_clock_us(uint64_t mono_us) {
         return mono_us;
     if (g_held.load(std::memory_order_acquire))
         mono_us = std::min(mono_us, g_hold_mono_us.load(std::memory_order_relaxed));
-    return mono_us - g_hold_off_us.load(std::memory_order_relaxed);
+    const uint64_t t = mono_us - g_hold_off_us.load(std::memory_order_relaxed);
+    uint64_t last = g_hold_last_us.load(std::memory_order_relaxed); // never back, as in host_millis
+    while (t > last && !g_hold_last_us.compare_exchange_weak(last, t, std::memory_order_relaxed))
+        ;
+    return std::max(t, last);
 }
 
 // The park point (guest_pause.h): Present calls it once per frame on whatever thread presents; the menu's answer is
@@ -1794,6 +1801,9 @@ void m_midiOutLongMsg(X86 *c) {
 void m_mixerGetNumDevs(X86 *c) {
     set_eax(c, 0);
 }
+void m_noDevice(X86 *c) {
+    set_eax(c, 2); // MMSYSERR_BADDEVICEID: success would leave the caller reading a structure nobody filled
+}
 void m_mixerNoDriver(X86 *c) {
     set_eax(c, 6); // MMSYSERR_NODRIVER
 }
@@ -2361,9 +2371,10 @@ const ImportShim g_misc_shims[] = {
     {"VERSION.dll", "VerQueryValueW", 4, v_VerQueryValueW},
     // WINMM: logging-only, correct stdcall pop counts so the guest stack stays
     // balanced. MIDI and aux output belong to the audio task.
-    {"WINMM.dll", "auxGetDevCapsA", 3, nullptr},
-    {"WINMM.dll", "auxGetVolume", 2, nullptr},
-    {"WINMM.dll", "auxSetVolume", 2, nullptr},
+    {"WINMM.dll", "auxGetDevCapsA", 3, m_noDevice},
+    {"WINMM.dll", "auxGetVolume", 2, m_noDevice},
+    {"WINMM.dll", "auxSetVolume", 2, m_noDevice},
+    {"WINMM.dll", "waveOutGetID", 2, m_noDevice},
     // DirectX and third-party DLLs are owned by later tasks; these entries only
     // record the callee's pop count so an early call cannot unbalance the stack.
     // Direct3D 9, D3DX 9 and DirectInput 8: a shader-era game's graphics and
@@ -2391,7 +2402,7 @@ const ImportShim g_misc_shims[] = {
     // Wave in and out: the audio task owns the behaviour; these keep the
     // stack balanced until it lands.
     {"WINMM.dll", "waveOutGetNumDevs", 0, nullptr},
-    {"WINMM.dll", "waveOutGetDevCapsA", 3, nullptr},
+    {"WINMM.dll", "waveOutGetDevCapsA", 3, m_noDevice},
     {"WINMM.dll", "waveOutOpen", 6, nullptr},
     {"WINMM.dll", "waveOutClose", 1, nullptr},
     {"WINMM.dll", "waveOutPrepareHeader", 3, nullptr},
@@ -2401,16 +2412,16 @@ const ImportShim g_misc_shims[] = {
     {"WINMM.dll", "waveOutGetPosition", 3, nullptr},
     {"WINMM.dll", "waveOutSetVolume", 2, nullptr},
     {"WINMM.dll", "waveInGetNumDevs", 0, nullptr},
-    {"WINMM.dll", "waveInGetDevCapsA", 3, nullptr},
-    {"WINMM.dll", "waveInOpen", 6, nullptr},
-    {"WINMM.dll", "waveInClose", 1, nullptr},
-    {"WINMM.dll", "waveInPrepareHeader", 3, nullptr},
-    {"WINMM.dll", "waveInUnprepareHeader", 3, nullptr},
-    {"WINMM.dll", "waveInAddBuffer", 3, nullptr},
-    {"WINMM.dll", "waveInStart", 1, nullptr},
-    {"WINMM.dll", "waveInStop", 1, nullptr},
-    {"WINMM.dll", "waveInReset", 1, nullptr},
-    {"WINMM.dll", "waveInGetPosition", 3, nullptr},
+    {"WINMM.dll", "waveInGetDevCapsA", 3, m_noDevice},
+    {"WINMM.dll", "waveInOpen", 6, m_noDevice},
+    {"WINMM.dll", "waveInClose", 1, m_noDevice},
+    {"WINMM.dll", "waveInPrepareHeader", 3, m_noDevice},
+    {"WINMM.dll", "waveInUnprepareHeader", 3, m_noDevice},
+    {"WINMM.dll", "waveInAddBuffer", 3, m_noDevice},
+    {"WINMM.dll", "waveInStart", 1, m_noDevice},
+    {"WINMM.dll", "waveInStop", 1, m_noDevice},
+    {"WINMM.dll", "waveInReset", 1, m_noDevice},
+    {"WINMM.dll", "waveInGetPosition", 3, m_noDevice},
     // TAPI is unavailable; retain logging-only behavior with a known guest ABI.
     {"TAPI32.dll", "lineAnswer", 3, nullptr},
     {"TAPI32.dll", "lineClose", 1, nullptr},

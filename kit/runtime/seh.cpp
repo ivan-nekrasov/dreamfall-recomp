@@ -1,4 +1,4 @@
-// x86 registration-chain dispatch and host checkpoints for Delphi frames.
+// x86 registration-chain dispatch and host checkpoints for Delphi and Microsoft frames.
 #include "seh.h"
 #include "imports.h"
 #include "memory.h"
@@ -6,6 +6,7 @@
 #include "profile.h"
 // kernel32.cpp: a guest exception unwinding past an atomic stretch ends it.
 void sched_atomic_unwind_to_esp(uint32_t esp);
+#include <algorithm>
 #include <cstdlib>
 #include <cstdio>
 #include <map>
@@ -16,6 +17,19 @@ constexpr uint32_t END_CHAIN = 0xffffffffu;
 constexpr uint32_t RECORD_BYTES = 0x50;
 constexpr uint32_t CONTEXT_BYTES = 0x2cc;
 constexpr uint32_t MAX_LINKS = 4096;
+// While a handler runs, Windows keeps a registration of its own at the head of the chain, and the C++ runtime
+// takes it for granted (_UnwindNestedFrames relinks it, _JumpToContinuation pops it). Its handler is never
+// called here: these two values stand for ntdll's. The third word is the frame whose handler was running.
+constexpr uint32_t RAISE_NODE = 0xfffffff1u, UNWIND_NODE = 0xfffffff2u;
+constexpr uint32_t NESTED_CALL = 0x10u, UNWINDING = 0x02u, NONCONTINUABLE = 0x01u;
+constexpr uint32_t MAX_EH_FRAMES = 8192;
+
+struct EhFrame {
+    X86 *cpu;
+    uint32_t registration;
+    uint32_t profile_depth, callback_depth, dispatch_depth;
+    jmp_buf env;
+};
 
 struct SehFrame {
     X86 *cpu;
@@ -42,6 +56,7 @@ struct SehDispatch {
     uint32_t record;
     uint32_t context;
     uint32_t callback_depth;
+    uint32_t esp; // where it was raised: whatever leaves the dispatch continues above this
 };
 
 void release_dispatch(SehDispatch *d) {
@@ -57,6 +72,8 @@ struct SehState {
     uint32_t g_seh_pending_target = 0;
     X86 *pending_cpu = nullptr;
     SehFrame *landing = nullptr;
+    EhFrame *eh = nullptr; // one block, never moved: only the pages in use are ever touched
+    uint32_t eh_count = 0, eh_target = 0;
     struct Diagnostic {
         bool failed = false;
         uint32_t eip = 0, esp = 0, head = 0;
@@ -68,6 +85,7 @@ struct SehState {
             delete f;
         for (SehDispatch *d : dispatches)
             release_dispatch(d);
+        free(eh);
     }
 };
 thread_local SehState state;
@@ -148,14 +166,25 @@ void fill_context(X86 *c, uint32_t context) {
     wr32(context + 0xc8, 0x23); // SS
 }
 
+// EXCEPTION_CONTINUE_EXECUTION goes on with the CONTEXT the handlers leave behind. Only the integer registers can
+// be taken over: the raise returns to translated code, which has one place to return to.
+void resume_context(X86 *c, uint32_t context) {
+    const int regs[] = {R_EDI, R_ESI, R_EBX, R_EDX, R_ECX, R_EAX, R_EBP};
+    for (uint32_t i = 0; i < 7; ++i)
+        c->r[regs[i]] = rd32(context + 0x9c + i * 4);
+    if (rd32(context + 0xb8) != rd32(c->r[R_ESP]) || rd32(context + 0xc4) != c->r[R_ESP])
+        LOGW("SEH: a handler continues at EIP=%08x ESP=%08x; the raise returns to %08x instead", rd32(context + 0xb8),
+             rd32(context + 0xc4), rd32(c->r[R_ESP]));
+}
+
 SehDispatch *new_dispatch(X86 *c, uint32_t supplied_record = 0) {
     if (supplied_record && !gm_valid(supplied_record, RECORD_BYTES))
         invalid_chain(c, 0, supplied_record, "invalid exception record");
-    uint32_t storage = heap_alloc(RECORD_BYTES + CONTEXT_BYTES, true);
+    uint32_t storage = heap_alloc(RECORD_BYTES + CONTEXT_BYTES + 4, true);
     if (!storage)
         invalid_chain(c, 0, 0, "cannot allocate exception records");
     SehDispatch *d = new SehDispatch{c, storage, supplied_record ? supplied_record : storage,
-                                     storage + RECORD_BYTES, recomp_callback_depth()};
+                                     storage + RECORD_BYTES, recomp_callback_depth(), c->r[R_ESP]};
     state.dispatches.push_back(d);
     fill_context(c, d->context);
     return d;
@@ -168,16 +197,27 @@ void finish_dispatch(SehDispatch *d) {
     release_dispatch(d);
 }
 
-uint32_t call_handler(X86 *c, uint32_t reg, SehDispatch *d) {
+// Returns false when the handler asked for the raise to be continued.
+bool call_handler(X86 *c, uint32_t reg, SehDispatch *d, uint32_t node_kind) {
     uint32_t handler = rd32(reg + 4);
     if (!handler || !gm_valid(handler, 1))
         invalid_chain(c, reg, handler, "invalid handler");
     LOGV("SEH handler: registration=%08x handler=%08x flags=%08x", reg, handler,
          rd32(d->record + 4));
-    uint32_t args[] = {d->record, reg, d->context, 0};
+    const uint32_t esp = c->r[R_ESP], head = rd32(c->fs_base), node = (esp - 12) & ~3u;
+    wr32(node, head);
+    wr32(node + 4, node_kind);
+    wr32(node + 8, reg);
+    c->r[R_ESP] = node;
+    wr32(c->fs_base, node);
+    uint32_t args[] = {d->record, reg, d->context, d->context + CONTEXT_BYTES};
     uint32_t disposition = guest_call(c, handler, args, 4);
+    c->r[R_ESP] = esp;
+    wr32(c->fs_base, head);
+    if (disposition == 0 && node_kind == RAISE_NODE && !(rd32(d->record + 4) & NONCONTINUABLE))
+        return false;
     if (disposition == 0) {
-        LOGW("ExceptionContinueExecution requested; not supported (record=%08x code=%08x "
+        LOGW("ExceptionContinueExecution for an exception that cannot be continued (record=%08x code=%08x "
              "registration=%08x handler=%08x)",
              d->record, rd32(d->record), reg, handler);
         fatal_abort();
@@ -187,11 +227,75 @@ uint32_t call_handler(X86 *c, uint32_t reg, SehDispatch *d) {
              disposition, d->record, reg, handler);
         fatal_abort();
     }
-    return disposition;
+    return true;
+}
+
+void truncate_dispatches(size_t depth) {
+    while (state.dispatches.size() > depth) {
+        SehDispatch *d = state.dispatches.back();
+        state.dispatches.pop_back();
+        release_dispatch(d);
+    }
+}
+
+EhFrame *eh_find(X86 *c, uint32_t registration) {
+    for (uint32_t i = state.eh_count; i-- > 0;)
+        if (state.eh[i].cpu == c && state.eh[i].registration == registration)
+            return &state.eh[i];
+    return nullptr;
+}
+
+[[noreturn]] void eh_leave_for(X86 *c, EhFrame *f, uint32_t target) {
+    LOGV("SEH: continuing at %08x in the function that registered %08x", target, f->registration);
+    recomp_seh_callback_leave(c, f->callback_depth + 1);
+    truncate_dispatches(f->dispatch_depth);
+    state.eh_count = uint32_t(f - state.eh) + 1; // f itself stays armed
+    state.g_seh_pending_target = 0;
+    state.pending_cpu = nullptr;
+    state.eh_target = c->eip = target;
+    mods_hooks_unwind_to_esp(f->registration);
+    sched_atomic_unwind_to_esp(f->registration);
+    recomp_profile_truncate(f->profile_depth);
+    recomp_callback_truncate(f->callback_depth);
+    RECOMP_LONGJMP(f->env, 1);
 }
 } // namespace
 
 extern "C" {
+
+jmp_buf *recomp_eh_enter(X86 *c) {
+    SehState &s = state;
+    if (!s.eh)
+        s.eh = (EhFrame *)calloc(MAX_EH_FRAMES, sizeof(EhFrame));
+    const uint32_t reg = rd32(c->fs_base);
+    if (!s.eh || s.eh_count == MAX_EH_FRAMES)
+        invalid_chain(c, reg, 0, "too many live exception frames");
+    EhFrame &f = s.eh[s.eh_count++];
+    f.cpu = c;
+    f.registration = reg;
+    f.profile_depth = recomp_profile_depth();
+    f.callback_depth = recomp_callback_depth();
+    f.dispatch_depth = uint32_t(s.dispatches.size());
+    return &f.env;
+}
+
+// The chain grows towards lower addresses, so every record below the new head is off it.
+void recomp_eh_unlink(X86 *c) {
+    SehState &s = state;
+    const uint32_t head = rd32(c->fs_base);
+    while (s.eh_count && s.eh[s.eh_count - 1].cpu == c && s.eh[s.eh_count - 1].registration < head)
+        --s.eh_count;
+}
+
+void recomp_eh_land(X86 *c) {
+    recomp_jump(c, state.eh_target);
+}
+
+void recomp_eh_except(X86 *c, uint32_t at) {
+    EhFrame *f = state.dispatches.empty() ? nullptr : eh_find(c, c->r[R_EBP] - 0x10);
+    if (f && state.dispatches.size() > f->dispatch_depth)
+        eh_leave_for(c, f, at);
+}
 
 // Inspection only: do not repair or dereference an invalid link. Retain the
 // last valid boundary so one message bounds the first corrupting guest code.
@@ -314,7 +418,7 @@ void recomp_seh_frame_leave(X86 *c) {
 }
 
 uint32_t recomp_seh_pending_target(void) {
-    return state.g_seh_pending_target;
+    return state.g_seh_pending_target ? state.g_seh_pending_target : uint32_t(!state.dispatches.empty());
 }
 
 // Called only for computed jumps, before even an existing dispatch-table hit.
@@ -323,6 +427,20 @@ void recomp_seh_intercept(X86 *c, uint32_t target) {
     recomp_seh_validate_chain(c, "intercept", "");
     trace_frames(c, "intercept");
     uint32_t reg = state.g_seh_pending_target;
+    if (!reg) {
+        // During a dispatch: _JumpToContinuation has set EBP and the ESP the function saved below its
+        // registration. Every other jump stays on the dispatcher's stack, below the raise.
+        if (state.dispatches.empty() || state.dispatches.back()->cpu != c ||
+            c->r[R_ESP] <= state.dispatches.back()->esp)
+            return;
+        for (const SehFrame *f : state.frames)
+            if (f->cpu == c && f->active_landing)
+                return; // a Delphi block finishes its function on the dispatcher's host stack
+        EhFrame *f = eh_find(c, c->r[R_EBP] - 0xc);
+        if (!f || rd32(f->registration - 4) != c->r[R_ESP])
+            invalid_chain(c, c->r[R_EBP] - 0xc, target, "leaving a dispatch for a function without a checkpoint");
+        eh_leave_for(c, f, target);
+    }
     SehFrame *landing = nullptr;
     for (size_t i = state.frames.size(); i-- > 0;)
         if (state.frames[i]->cpu == c && state.frames[i]->registration == reg) {
@@ -375,14 +493,13 @@ void recomp_seh_land(X86 *c) {
             delete landing;
             break;
         }
-    while (state.dispatches.size() > depth) {
-        SehDispatch *d = state.dispatches.back();
-        state.dispatches.pop_back();
-        release_dispatch(d);
-    }
+    truncate_dispatches(depth);
 }
 
 void recomp_seh_callback_leave(X86 *c, uint32_t depth) {
+    while (state.eh_count && state.eh[state.eh_count - 1].cpu == c &&
+           state.eh[state.eh_count - 1].callback_depth >= depth)
+        --state.eh_count;
     for (size_t i = state.frames.size(); i-- > 0;) {
         SehFrame *f = state.frames[i];
         if (f->cpu != c)
@@ -407,6 +524,14 @@ void recomp_seh_reset(X86 *c) {
     else
         state.diagnostics.clear();
     recomp_callback_reset(c);
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < state.eh_count; ++i)
+        if (c && state.eh[i].cpu != c) {
+            if (kept != i)
+                state.eh[kept] = state.eh[i];
+            ++kept;
+        }
+    state.eh_count = kept;
     for (size_t i = state.frames.size(); i-- > 0;)
         if (!c || state.frames[i]->cpu == c) {
             if (state.landing == state.frames[i])
@@ -440,10 +565,24 @@ int recomp_seh_raise(X86 *c, uint32_t code, uint32_t flags, uint32_t nargs, uint
     for (uint32_t i = 0; i < nargs; ++i)
         wr32(d->record + 20 + i * 4, rd32(args + i * 4));
     ChainWalk walk;
+    uint32_t nested = 0; // the frame whose handler raised this one: until it is passed, NESTED_CALL is set
     for (uint32_t reg = chain_head(c); reg != END_CHAIN;) {
         walk.visit(c, reg, 0);
         uint32_t next = rd32(reg);
-        call_handler(c, reg, d);
+        const uint32_t handler = rd32(reg + 4);
+        if (handler == RAISE_NODE) {
+            wr32(d->record + 4, rd32(d->record + 4) | NESTED_CALL);
+            nested = std::max(nested, rd32(reg + 8));
+        } else if (handler != UNWIND_NODE && !call_handler(c, reg, d, RAISE_NODE)) {
+            *c = saved;
+            resume_context(c, d->context);
+            finish_dispatch(d);
+            return 1;
+        }
+        if (reg == nested) {
+            wr32(d->record + 4, rd32(d->record + 4) & ~NESTED_CALL);
+            nested = 0;
+        }
         reg = next;
     }
     *c = saved; // retain the original raise's registers for the existing diagnostics
@@ -473,7 +612,7 @@ void recomp_seh_unwind(X86 *c, uint32_t target, uint32_t target_ip, uint32_t rec
         wr32(d->record, 0xc0000027u); // STATUS_UNWIND
         wr32(d->record + 12, rd32(c->r[R_ESP]));
     }
-    wr32(d->record + 4, rd32(d->record + 4) | 2u);
+    wr32(d->record + 4, rd32(d->record + 4) | UNWINDING | (target ? 0u : 4u /* EXIT_UNWIND */));
     ChainWalk walk;
     uint32_t reg = chain_head(c);
     uint32_t end = target ? target : END_CHAIN;
@@ -482,15 +621,23 @@ void recomp_seh_unwind(X86 *c, uint32_t target, uint32_t target_ip, uint32_t rec
             invalid_chain(c, reg, target, "unwind target is absent from chain");
         walk.visit(c, reg, target);
         uint32_t next = rd32(reg);
-        call_handler(c, reg, d);
+        const uint32_t handler = rd32(reg + 4);
+        // Collided: that unwind had already called this frame's handler. Windows steps past the frame too, even
+        // when it is the target (ntdll in Wine and ReactOS), and then fails with STATUS_INVALID_UNWIND_TARGET.
+        if (handler == UNWIND_NODE)
+            next = rd32(rd32(reg + 8));
+        else if (handler != RAISE_NODE)
+            call_handler(c, reg, d, UNWIND_NODE);
         wr32(c->fs_base, next);
         reg = next;
     }
     if (target)
         validate_registration(c, target, target);
     wr32(c->fs_base, end);
-    state.g_seh_pending_target = target;
-    state.pending_cpu = target ? c : nullptr;
+    // A Microsoft frame is recognised when its runtime leaves for it, after the catch block has run.
+    const bool eh = target && eh_find(c, target);
+    state.g_seh_pending_target = eh ? 0 : target;
+    state.pending_cpu = target && !eh ? c : nullptr;
     c->r[R_EAX] = retval;
     LOGV("RtlUnwind: registration=%08x target_ip=%08x retval=%08x", target, target_ip, retval);
     trace_frames(c, "unwind ready");
@@ -500,6 +647,9 @@ void recomp_seh_unwind(X86 *c, uint32_t target, uint32_t target_ip, uint32_t rec
 #ifdef POPM_TESTING
 void recomp_seh_test_unhandled_hook(RecompSehUnhandledHook hook) {
     unhandled_hook = hook;
+}
+uint32_t recomp_eh_test_count(void) {
+    return state.eh_count;
 }
 uint32_t recomp_seh_test_frame_count(X86 *c) {
     uint32_t n = 0;

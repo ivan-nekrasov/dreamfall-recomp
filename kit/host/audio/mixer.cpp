@@ -122,6 +122,7 @@ struct Player {
     double played = 0; // frames rendered since play(), at the source rates
     float volume = 1.0f;
     bool playing = false;
+    bool paused = false; // host_audio_hold: silent, and nothing is consumed
 };
 
 std::mutex g_render_mutex;
@@ -207,6 +208,8 @@ void render_block(float *const *out, uint32_t frames) {
     {
         std::lock_guard<std::mutex> render(g_render_mutex);
         for (auto &entry : g_players) {
+            if (entry.second.paused)
+                continue;
             if (entry.second.playing)
                 ++busy;
             render_player(entry.first, entry.second, out, frames);
@@ -1626,9 +1629,10 @@ template <class Apply> static void reschedule_from_current(int32_t id, Apply app
         Channel *channel = channel_for(id, true);
         if (!channel)
             return;
-        apply(*channel);
+        const bool changed = apply(*channel);
         reconcile_locked(id, *channel);
-        playing = channel->playing && !channel->pcm.empty();
+        // A ring is converted as it is fed: what follows takes the new value, and it must not be cut loose.
+        playing = changed && !channel->ring_mode && channel->playing && !channel->pcm.empty();
     }
     if (!playing)
         return;
@@ -1655,8 +1659,7 @@ extern "C" void host_audio_set_pan(int32_t id, int32_t pan) {
     reschedule_from_current(id, [pan](Channel &ch) {
         const bool changed = ch.pan_mb != pan;
         ch.pan_mb = pan;
-        if (!changed)
-            ch.playing = false; // nothing to redo
+        return changed;
     });
 }
 
@@ -1667,9 +1670,9 @@ extern "C" void host_audio_set_frequency(int32_t id, uint32_t hz) {
         // with, and stop overriding it.
         ch.rate_overridden = hz != 0;
         uint32_t rate = hz ? hz : ch.base_rate;
-        if (rate == ch.rate)
-            ch.playing = false; // nothing to redo
+        const bool changed = rate != ch.rate;
         ch.rate = rate;
+        return changed;
     });
 }
 
@@ -1737,7 +1740,34 @@ extern "C" int32_t host_audio_is_playing(int32_t id) {
     return playing ? 1 : 0;
 }
 
+extern "C" void host_audio_hold(int32_t id, int32_t held) {
+    std::lock_guard<std::mutex> api(g_api_mutex);
+    if (g_ops)
+        return;
+    std::lock_guard<std::mutex> render(g_render_mutex);
+    auto it = g_players.find(id);
+    if (it != g_players.end())
+        it->second.paused = held != 0;
+}
+
+// The channel goes to another sound: nothing of this one's settings may follow it.
+extern "C" void host_audio_release(int32_t id) {
+    std::lock_guard<std::mutex> api(g_api_mutex);
+    {
+        DataLock held;
+        if (Channel *channel = channel_for(id, false)) {
+            channel->rate_overridden = false;
+            channel->pan_mb = channel->volume_mb = 0;
+        }
+    }
+    std::lock_guard<std::mutex> render(g_render_mutex);
+    auto it = g_players.find(id);
+    if (it != g_players.end())
+        it->second.paused = false;
+}
+
 void host_audio_pause(bool paused) {
+    std::lock_guard<std::mutex> api(g_api_mutex); // the output may be reopening on another thread
     if (g_sink)
         g_sink->pause(paused);
 }

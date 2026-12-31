@@ -1661,8 +1661,7 @@ static inline double fprem_common(X86 *c, double a, double b, int ieee) {
         /* Partial reduction: take out the top of the quotient only, leaving
          * the exponent difference smaller, and tell the guest to come back. */
         double scale = scalbn(B, ea - eb - 32);
-        double part = trunc(A / scale);
-        r = A - part * scale;
+        r = fmod(A, scale); /* exact; dividing first lost bits of the remainder */
         fprem_flags(c, 0, 1);
         return a < 0 ? -r : r;
     }
@@ -1690,7 +1689,30 @@ static inline double fprem_common(X86 *c, double a, double b, int ieee) {
 
 /* FSCALE: ST(0) *= 2 ** trunc(ST(1)) */
 static inline double fscale(double a, double b) {
-    return ldexp(a, (int)trunc(b));
+    if (isnan(a) || isnan(b))
+        return a + b;
+    if (isinf(b)) {
+        if (b > 0 ? a == 0.0 : isinf(a))
+            return x87_indefinite();
+        return copysign(b > 0 ? (double)INFINITY : 0.0, a);
+    }
+    return ldexp(a, (int)(b > 40000.0 ? 40000.0 : b < -40000.0 ? -40000.0 : b));
+}
+
+/* FSIN, FCOS, FPTAN, FSINCOS: C2 is set, and nothing else happens, for a finite operand of 2^63 or more;
+ * otherwise it is cleared. An infinity is an invalid operand. */
+static inline int x87_trig_range(X86 *c, double *v) {
+    c->fpu_sw = (uint16_t)(c->fpu_sw & (uint16_t)~0x0600u);
+    if (isinf(*v)) {
+        c->fpu_sw |= 0x0001u;
+        *v = x87_indefinite();
+        return 1;
+    }
+    if (fabs(*v) >= 9223372036854775808.0) {
+        c->fpu_sw |= 0x0400u;
+        return 0;
+    }
+    return 1;
 }
 
 /* ----------------------------------------------------------------- MMX ---
@@ -1874,7 +1896,7 @@ static inline uint64_t mmx_psra(uint64_t a, uint64_t count, unsigned bits) {
 /* FXTRACT: ST(0) becomes its exponent, and its significand is pushed. */
 static inline double fxtract_exponent(double v) {
     if (v == 0.0 || isnan(v) || isinf(v))
-        return v == 0.0 ? -(double)INFINITY : v;
+        return v == 0.0 ? -(double)INFINITY : fabs(v); /* +inf for either infinity */
     return (double)ilogb(v);
 }
 static inline double fxtract_significand(double v) {

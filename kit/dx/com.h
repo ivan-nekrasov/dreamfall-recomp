@@ -138,6 +138,8 @@ enum ComIface : uint16_t {
     IF_D3DVERTEXBUFFER9,
     IF_D3DINDEXBUFFER9,
     IF_D3DVERTEXDECL9,
+    IF_D3DVERTEXSHADER9,
+    IF_D3DPIXELSHADER9,
     IF_D3DQUERY9,
     // DirectInput 8: the same objects as DirectInput, reached through the
     // version 8 vtables.
@@ -211,6 +213,8 @@ enum ComKind : uint16_t {
     K_D3D9VB,         // a vertex buffer
     K_D3D9IB,         // an index buffer
     K_D3D9DECL,       // a vertex declaration
+    K_D3D9VSHADER,    // a vertex shader: its tokens in `blob`
+    K_D3D9PSHADER,
     K_D3D9QUERY,      // an occlusion or event query
     K_D3D9VOLUMETEXTURE,
     K_D3D9VOLUME, // one mip volume, owned by its texture
@@ -306,6 +310,7 @@ struct ComObj {
     SlotPacer present_slots;          // 3.0.2: the limit on the presenter's refresh slots when it paces at the limit
     int present_fps = 0;
     int present_locked = -1;          // 1 slots, 0 own clock, -1 not decided yet
+    bool present_vsync = false;       // D3DPRESENT_PARAMETERS::PresentationInterval asks for the display's pace
     std::vector<uint32_t> viewports;
     uint32_t render_state[D3D_RENDERSTATE_MAX] = {0};
     uint32_t light_state[D3D_LIGHTSTATE_MAX] = {0};
@@ -348,6 +353,7 @@ struct ComObj {
     uint32_t samples = 0;  // Direct3D 9 surfaces and devices: multisample count, 0 for none
     bool acquired = false;
     uint32_t di_coop = 0;
+    bool events_lost = false; // the buffer overflowed: the next GetDeviceData says so
     uint32_t data_format_size = 0;
     uint32_t buffer_size = 0;  // DIPROP_BUFFERSIZE
     uint32_t notify_event = 0; // SetEventNotification, 0 when none

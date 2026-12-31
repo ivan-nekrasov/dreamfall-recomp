@@ -28,15 +28,23 @@ struct D9V2F {
     float fog;
     float fogz;
 };
-struct D9VSParams { float4 halfpix; float4 ascale[16]; int4 bconst[4]; };
+struct D9VSParams { float4 halfpix; float4 ascale[16]; int4 bconst[4]; float4 clip; };
 struct D9PSParams {
-    float alpha_ref; int alpha_func; int fog_mode; int pad0;
+    float alpha_ref; int alpha_func; int fog_mode; int range;
     float4 fog_color;
     float fog_start; float fog_end; float fog_density; float pad1;
     int4 bconst[4];
+    float4 bump[8];
 };
+// What a target of 8 bits a colour would have held (D9PSParams::range).
+static float4 d9_low(constant D9PSParams &P, float4 v) { return P.range == 1 ? saturate(v) : v; }
 static inline float4 d9_dz(float4 v) { return float4(v.x / v.z, v.y / v.z, v.z, v.w); }
 static inline float4 d9_dw(float4 v) { return float4(v.x / v.w, v.y / v.w, v.z, v.w); }
+// A zero operand gives the largest number, not infinity: infinity times zero would be a NaN.
+static inline float d9_rcp(float x) { return x == 0.0 ? 3.4028234e38 : 1.0 / x; }
+static inline float d9_rsq(float x) { return x == 0.0 ? 3.4028234e38 : 1.0 / sqrt(abs(x)); }
+static inline float d9_pow(float x, float y) { return y == 0.0 ? 1.0 : x == 0.0 ? (y < 0.0 ? 3.4028234e38 : 0.0) : pow(abs(x), y); }
+static inline float d9_log(float x) { return x == 0.0 ? -3.4028234e38 : log2(abs(x)); }
 static inline float4 d9_lit(float4 a) {
     float4 o = float4(1.0, max(a.x, 0.0), 0.0, 1.0);
     if (a.x > 0.0 && a.y > 0.0)
@@ -64,6 +72,10 @@ static inline bool d9_cmp(int f, float a, float b) {
 const char *kGlslPrelude = R"GLSL(#version 450
 vec4 d9_dz(vec4 v) { return vec4(v.x / v.z, v.y / v.z, v.z, v.w); }
 vec4 d9_dw(vec4 v) { return vec4(v.x / v.w, v.y / v.w, v.z, v.w); }
+float d9_rcp(float x) { return x == 0.0 ? 3.4028234e38 : 1.0 / x; }
+float d9_rsq(float x) { return x == 0.0 ? 3.4028234e38 : 1.0 / sqrt(abs(x)); }
+float d9_pow(float x, float y) { return y == 0.0 ? 1.0 : x == 0.0 ? (y < 0.0 ? 3.4028234e38 : 0.0) : pow(abs(x), y); }
+float d9_log(float x) { return x == 0.0 ? -3.4028234e38 : log2(abs(x)); }
 vec4 d9_lit(vec4 a) {
     vec4 o = vec4(1.0, max(a.x, 0.0), 0.0, 1.0);
     if (a.x > 0.0 && a.y > 0.0)
@@ -92,6 +104,10 @@ bool d9_cmp(int f, float a, float b) {
 const char *kWgslPrelude = R"WGSL(diagnostic(off, derivative_uniformity);
 fn d9_dz(v: vec4f) -> vec4f { return vec4f(v.x / v.z, v.y / v.z, v.z, v.w); }
 fn d9_dw(v: vec4f) -> vec4f { return vec4f(v.x / v.w, v.y / v.w, v.z, v.w); }
+fn d9_rcp(x: f32) -> f32 { return select(1.0 / x, 3.4028234e38, x == 0.0); }
+fn d9_rsq(x: f32) -> f32 { return select(inverseSqrt(abs(x)), 3.4028234e38, x == 0.0); }
+fn d9_pow(x: f32, y: f32) -> f32 { return select(select(pow(abs(x), y), select(0.0, 3.4028234e38, y < 0.0), x == 0.0), 1.0, y == 0.0); }
+fn d9_log(x: f32) -> f32 { return select(log2(abs(x)), -3.4028234e38, x == 0.0); }
 fn d9_lit(a: vec4f) -> vec4f {
     var o = vec4f(1.0, max(a.x, 0.0), 0.0, 1.0);
     if (a.x > 0.0 && a.y > 0.0) {
@@ -164,6 +180,7 @@ struct Gen {
     uint32_t color_outputs = 0;
     bool writes_depth = false;
     PixelVariant variant;
+    bool per_sample = false; // pixel_source: soft
     int depth = 0;      // open loops and ifs
     int loop_depth = 0; // open rep/loop blocks, for break
     std::string indent() const {
@@ -272,8 +289,15 @@ struct Gen {
         failed = true;
     }
 
+    // While the second half of a co-issued pair is written: the register the first half has just changed.
+    // Both halves read what was there before either.
+    bool paired = false;
+    Dst pair_first;
+
     std::string base(const Src &s) {
         char buf[96];
+        if (paired && s.type == pair_first.type && s.index == pair_first.index)
+            return "pair_";
         switch (s.type) {
         case R_TEMP:
             snprintf(buf, sizeof buf, "r[%u]", s.index & 31);
@@ -295,7 +319,10 @@ struct Gen {
                          glsl() || wgsl() ? const_limit - 1 : 255);
                 return buf;
             }
-            snprintf(buf, sizeof buf, "c[%u]", s.index);
+            if (p.pixel && p.major == 1) // these registers hold -1..1 whatever the game stores
+                snprintf(buf, sizeof buf, "clamp(c[%u], %s(-1.0), %s(1.0))", s.index, F4.c_str(), F4.c_str());
+            else
+                snprintf(buf, sizeof buf, "c[%u]", s.index);
             return buf;
         case R_ADDR:
             if (!p.pixel)
@@ -491,8 +518,9 @@ struct Gen {
         }
         std::string extra = bias  ? ", bias((" + coord + ").w)"
                             : lod ? ", level((" + coord + ").w)"
+                            : per_sample ? ", bias(sharper)"
                                   : "";
-        return "tx" + n + ".sample(sm" + n + ", " + lookup + extra + ")";
+        return "d9_low(P, tx" + n + ".sample(sm" + n + ", " + lookup + extra + "))";
     }
 
     bool is_depth(uint32_t stage) const {
@@ -591,14 +619,10 @@ struct Gen {
             write(in.dst, F4 + "(dot((" + S(0) + ").xy, (" + S(1) + ").xy) + (" + S(2) + ").x)");
             return;
         case OP_RCP:
-            write(in.dst, F4 + "(1.0 / (" + S(0) + ").x)");
+            write(in.dst, F4 + "(d9_rcp((" + S(0) + ").x))");
             return;
         case OP_RSQ:
-            write(in.dst, F4 +
-                              (glsl()   ? "(inversesqrt(abs(("
-                               : wgsl() ? "(inverseSqrt(abs(("
-                                        : "(rsqrt(abs((") +
-                              S(0) + ").x)))");
+            write(in.dst, F4 + "(d9_rsq((" + S(0) + ").x))");
             return;
         case OP_FRC:
             write(in.dst, "fract(" + S(0) + ")");
@@ -620,10 +644,10 @@ struct Gen {
             return;
         case OP_LOG:
         case OP_LOGP:
-            write(in.dst, F4 + "(log2(abs((" + S(0) + ").x)))");
+            write(in.dst, F4 + "(d9_log((" + S(0) + ").x))");
             return;
         case OP_POW:
-            write(in.dst, F4 + "(pow(abs((" + S(0) + ").x), (" + S(1) + ").x))");
+            write(in.dst, F4 + "(d9_pow((" + S(0) + ").x, (" + S(1) + ").x))");
             return;
         case OP_NRM:
             write(in.dst, "d9_nrm(" + S(0) + ")");
@@ -721,6 +745,50 @@ struct Gen {
                   sample(in.dst.index, "(" + S(0) + (in.op == OP_TEXREG2AR ? ").wxxx" : ").yzzz"),
                          false, false));
             return;
+        case OP_TEXBEM: {
+            // ps_1_x bump environment lookup: the source's red and green, through the
+            // stage's 2x2 matrix, displace this stage's texture coordinate.
+            if (glsl() || wgsl()) {
+                fail("texbem (Metal only)");
+                return;
+            }
+            const std::string n = std::to_string(in.dst.index & 7);
+            write(in.dst, sample(in.dst.index & 7,
+                                 "(tc[" + n + "] + float4(P.bump[" + n + "].xy * (" + S(0) +
+                                     ").x + P.bump[" + n + "].zw * (" + S(0) + ").y, 0.0, 0.0))",
+                                 variant.projected_mask >> (in.dst.index & 7) & 1, false));
+            return;
+        }
+        case OP_TEXM3X3PAD:
+        case OP_TEXM3X3TEX:
+        case OP_TEXM3X3VSPEC: {
+            // Three rows, one per stage: texture coordinates times a normal. The last
+            // stage samples along the product, or along the eye vector (the three w
+            // components) reflected in it.
+            if (glsl() || wgsl()) {
+                fail("texm3x3 (Metal only)");
+                return;
+            }
+            const uint32_t stage = in.dst.index & 7;
+            const std::string n = std::to_string(stage);
+            body += indent() + "float m3_" + n + " = dot(tc[" + n + "].xyz, (" + S(0) + ").xyz);\n";
+            if (in.op == OP_TEXM3X3PAD)
+                return;
+            if (stage < 2) {
+                fail("texm3x3 without its two pads");
+                return;
+            }
+            const std::string a = std::to_string(stage - 2), b = std::to_string(stage - 1);
+            body += indent() + "float3 m3n_" + n + " = float3(m3_" + a + ", m3_" + b + ", m3_" + n + ");\n";
+            if (in.op == OP_TEXM3X3VSPEC) {
+                body += indent() + "float3 m3e_" + n + " = float3(tc[" + a + "].w, tc[" + b + "].w, tc[" + n +
+                        "].w);\n";
+                body += indent() + "m3n_" + n + " = 2.0 * dot(m3n_" + n + ", m3e_" + n + ") / max(dot(m3n_" + n +
+                        ", m3n_" + n + "), 1e-20) * m3n_" + n + " - m3e_" + n + ";\n";
+            }
+            write(in.dst, sample(stage, "float4(m3n_" + n + ", 1.0)", false, false));
+            return;
+        }
         case OP_TEXLDL:
             write(in.dst, sample(in.src[1].index, S(0), false, false, true));
             return;
@@ -841,8 +909,23 @@ struct Gen {
 
 // Walks the program; false with the reason when it cannot be translated.
 bool generate(Gen &g, std::string *why) {
-    for (const Inst &in : g.p.code)
-        g.instruction(in);
+    const std::vector<Inst> &code = g.p.code;
+    for (size_t i = 0; i < code.size(); ++i) {
+        if (i + 1 < code.size() && code[i + 1].coissue && code[i].has_dst) {
+            Src old;
+            old.type = code[i].dst.type;
+            old.index = code[i].dst.index;
+            g.body += std::string(g.wgsl() ? "{ let" : "{ ") + (g.wgsl() ? "" : g.F4) + " pair_ = " + g.base(old) + ";\n";
+            g.instruction(code[i]);
+            g.pair_first = code[i].dst;
+            g.paired = true;
+            g.instruction(code[++i]);
+            g.paired = false;
+            g.body += "}\n";
+            continue;
+        }
+        g.instruction(code[i]);
+    }
     if (!g.failed && g.depth != 0)
         g.fail("unclosed loop or if");
     if (g.failed) {
@@ -865,7 +948,7 @@ std::vector<uint32_t> input_registers(const Program &p) {
 
 } // namespace
 
-bool vertex_source(const Program &p, std::string *out, std::string *why) {
+bool vertex_source(const Program &p, std::string *out, std::string *why, bool clip) {
     if (!p.ok || p.pixel) {
         if (why)
             *why = p.ok ? "not a vertex shader" : p.why;
@@ -875,6 +958,10 @@ bool vertex_source(const Program &p, std::string *out, std::string *why) {
     if (!generate(g, why))
         return false;
     std::string s = kPrelude;
+    if (clip) {
+        const std::string last = "    float fogz;\n};";
+        s.replace(s.find(last), last.size(), "    float fogz;\n    float clip [[clip_distance]];\n};");
+    }
     s += "struct D9VIn {\n";
     const std::vector<uint32_t> order = input_registers(p);
     const std::set<uint32_t> seen(order.begin(), order.end());
@@ -899,6 +986,7 @@ bool vertex_source(const Program &p, std::string *out, std::string *why) {
     s += "    D9V2F o;\n"
          "    o.pos = opos;\n"
          "    o.pos.xy += P.halfpix.xy * opos.w;\n"
+         "    o.pos.z += P.halfpix.z * opos.w;\n"
          "    o.d0 = " +
          std::string(p.major >= 3 ? "od[0]" : "saturate(od[0])") +
          ";\n"
@@ -907,15 +995,16 @@ bool vertex_source(const Program &p, std::string *out, std::string *why) {
          ";\n"
          "    o.t0 = ot[0]; o.t1 = ot[1]; o.t2 = ot[2]; o.t3 = ot[3];\n"
          "    o.t4 = ot[4]; o.t5 = ot[5]; o.t6 = ot[6]; o.t7 = ot[7];\n"
-         "    o.fog = ofog.x;\n"
-         "    o.fogz = opos.z;\n"
+         "    o.fog = saturate(ofog.x);\n"
+         "    o.fogz = P.halfpix.w > 0.5 ? opos.w : opos.z;\n" +
+         std::string(clip ? "    o.clip = dot(opos, P.clip);\n" : "") +
          "    return o;\n"
          "}\n";
     *out = s;
     return true;
 }
 
-bool pixel_source(const Program &p, const PixelVariant &v, std::string *out, std::string *why) {
+bool pixel_source(const Program &p, const PixelVariant &v, std::string *out, std::string *why, bool soft) {
     if (!p.ok || !p.pixel) {
         if (why)
             *why = p.ok ? "not a pixel shader" : p.why;
@@ -923,6 +1012,7 @@ bool pixel_source(const Program &p, const PixelVariant &v, std::string *out, std
     }
     Gen g(p, Lang::MSL);
     g.variant = v;
+    g.per_sample = soft;
     if (!generate(g, why))
         return false;
     std::string s = kPrelude;
@@ -939,46 +1029,87 @@ bool pixel_source(const Program &p, const PixelVariant &v, std::string *out, std
              "}\n";
     bool depth = g.writes_depth;
     uint32_t colors = p.major >= 2 ? (g.color_outputs | 1) : 1;
+    if (soft && (depth || colors != 1 || g.body.find("discard_fragment") != std::string::npos))
+        return pixel_source(p, v, out, why); // not a plain colour with an alpha
     s += "struct D9PSOut {\n";
     for (uint32_t i = 0; i < 4; ++i)
         if (colors >> i & 1)
             s += "    float4 c" + std::to_string(i) + " [[color(" + std::to_string(i) + ")]];\n";
     if (depth)
         s += "    float depth [[depth(any)]];\n";
+    if (soft)
+        s += "    uint mask [[sample_mask]];\n";
     s += "};\n";
-    s += "fragment D9PSOut ps_main(D9V2F vin [[stage_in]], constant float4 *c [[buffer(0)]],\n"
-         "                         constant D9PSParams &P [[buffer(1)]]";
+    std::string textures, passed, plain; // parameters of ps_main, as handed on to d9_shade, parameters of d9_shade
     for (uint32_t st : g.stages) {
-        const char *type = g.kind_of(st) == S_CUBE     ? "texturecube<float>"
-                           : g.kind_of(st) == S_VOLUME ? "texture3d<float>"
-                           : g.is_depth(st)            ? "depth2d<float>"
-                                                       : "texture2d<float>";
-        s += ",\n                         " + std::string(type) + " tx" + std::to_string(st) +
-             " [[texture(" + std::to_string(st) + ")]], sampler sm" + std::to_string(st) +
-             " [[sampler(" + std::to_string(st) + ")]]";
+        const std::string type = g.kind_of(st) == S_CUBE     ? "texturecube<float>"
+                                 : g.kind_of(st) == S_VOLUME ? "texture3d<float>"
+                                 : g.is_depth(st)            ? "depth2d<float>"
+                                                             : "texture2d<float>";
+        const std::string n = std::to_string(st);
+        textures += ",\n                         " + type + " tx" + n + " [[texture(" + n + ")]], sampler sm" + n +
+                    " [[sampler(" + n + ")]]";
+        plain += ", " + type + " tx" + n + ", sampler sm" + n;
+        passed += ", tx" + n + ", sm" + n;
     }
-    s += ") {\n"
-         "    float4 r[32] = {};\n"
-         "    float4 tc[8] = { vin.t0, vin.t1, vin.t2, vin.t3, vin.t4, vin.t5, vin.t6, vin.t7 };\n"
-         "    float4 t[8] = { vin.t0, vin.t1, vin.t2, vin.t3, vin.t4, vin.t5, vin.t6, vin.t7 };\n"
-         "    float4 iv[2] = { vin.d0, vin.d1 };\n"
-         "    float4 oc[4] = {};\n"
-         "    int aL = 0;\n"
-         "    float4 odepth = float4(vin.pos.z);\n";
-    s += g.body;
-    s += p.major >= 2 ? "    float4 col = oc[0];\n" : "    float4 col = saturate(r[0]);\n";
-    s += "    (void)aL;\n";
-    s += "    if (P.alpha_func != 8 &&\n"
-         "        !d9_cmp(P.alpha_func, floor(saturate(col.a) * 255.0 + 0.5), floor(P.alpha_ref * "
-         "255.0 + 0.5)))\n"
-         "        discard_fragment();\n"
-         "    if (" +
+    const std::string body =
+        "    float4 r[32] = {};\n"
+        "    float4 tc[8] = { vin.t0, vin.t1, vin.t2, vin.t3, vin.t4, vin.t5, vin.t6, vin.t7 };\n"
+        "    float4 t[8] = { vin.t0, vin.t1, vin.t2, vin.t3, vin.t4, vin.t5, vin.t6, vin.t7 };\n"
+        "    float4 iv[2] = { vin.d0, vin.d1 };\n"
+        "    float4 oc[4] = {};\n"
+        "    int aL = 0;\n"
+        "    float4 odepth = float4(vin.pos.z);\n" +
+        g.body;
+    if (soft) { // the program at a place in the pixel; what the caller does not use of it costs nothing
+        const char *names[] = {"d0", "d1", "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7"};
+        s += "static D9V2F d9_moved(D9V2F v, D9V2F x, D9V2F y, float2 by) {\n";
+        for (std::string n : names)
+            s += "    v." + n + " += x." + n + " * by.x + y." + n + " * by.y;\n";
+        s += "    return v;\n}\n"
+             "static float4 d9_shade(D9V2F vin, constant float4 *c, constant D9PSParams &P, float sharper" +
+             plain + ") {\n" + body + "    (void)aL;\n    return " + (p.major >= 2 ? "oc[0]" : "r[0]") + ";\n}\n";
+    }
+    s += "fragment D9PSOut ps_main(D9V2F vin [[stage_in]], constant float4 *c [[buffer(0)]],\n"
+         "                         constant D9PSParams &P [[buffer(1)]]" +
+         textures + ") {\n";
+    if (soft) {
+        s += "    D9V2F x = vin, y = vin;\n";
+        for (std::string n : {"d0", "d1", "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7"})
+            s += "    x." + n + " = dfdx(vin." + n + "); y." + n + " = dfdy(vin." + n + ");\n";
+        s += "    uint covered = 0, count = get_num_samples();\n"
+             "    float2 middle = 0;\n"
+             "    for (uint i = 0; i < count; ++i) {\n" // four samples tell twice the detail apart: one mip level sharper
+             "        const float2 at = get_sample_position(i) - 0.5;\n"
+             "        const float a = d9_shade(d9_moved(vin, x, y, at), c, P, -1.0" + passed + ").a;\n"
+             "        if (d9_cmp(P.alpha_func, floor(saturate(a) * 255.0 + 0.5), floor(P.alpha_ref * 255.0 + 0.5)))\n"
+             "            covered |= 1u << i, middle += at;\n"
+             "    }\n"
+             "    if (!covered)\n"
+             "        discard_fragment();\n"
+             "    const float4 shaded = d9_shade(d9_moved(vin, x, y, middle / max(float(popcount(covered)), 1.0)), c, P, 0.0" +
+             passed + ");\n"
+             "    float4 oc[1] = { shaded }, r[1] = { shaded };\n"
+             "    int aL = 0;\n";
+    } else {
+        s += body;
+    }
+    s += p.major >= 2 ? "    float4 col = oc[0];\n" : "    float4 col = P.range == 2 ? r[0] : saturate(r[0]);\n";
+    s += "    (void)aL;\n"
+         "    if (P.range == 1) col = saturate(col);\n"
+         "    else if (P.range == 2) col = float4(clamp(col.rgb, 0.0, 16.0), saturate(col.a));\n";
+    if (!soft)
+        s += "    if (P.alpha_func != 8 &&\n"
+             "        !d9_cmp(P.alpha_func, floor(saturate(col.a) * 255.0 + 0.5), floor(P.alpha_ref * "
+             "255.0 + 0.5)))\n"
+             "        discard_fragment();\n";
+    s += "    if (" +
          std::string(p.major >= 3 ? "false && " : "") +
          "P.fog_mode != 0) {\n"
          "        float f;\n"
          "        float z = vin.fogz;\n"
          "        if (P.fog_mode == 1) f = vin.fog;\n"
-         "        else if (P.fog_mode == 2) f = (P.fog_end - z) / (P.fog_end - P.fog_start);\n"
+         "        else if (P.fog_mode == 2) f = P.fog_end == P.fog_start ? (z < P.fog_end ? 1.0 : 0.0) : (P.fog_end - z) / (P.fog_end - P.fog_start);\n"
          "        else if (P.fog_mode == 3) f = exp(-P.fog_density * z);\n"
          "        else f = exp(-(P.fog_density * z) * (P.fog_density * z));\n"
          "        col.rgb = mix(P.fog_color.rgb, col.rgb, saturate(f));\n"
@@ -990,6 +1121,8 @@ bool pixel_source(const Program &p, const PixelVariant &v, std::string *out, std
             s += "    o.c" + std::to_string(i) + " = oc[" + std::to_string(i) + "];\n";
     if (depth)
         s += "    o.depth = odepth.x;\n";
+    if (soft)
+        s += "    o.mask = covered;\n";
     s += "    return o;\n"
          "}\n";
     *out = s;
@@ -999,7 +1132,8 @@ bool pixel_source(const Program &p, const PixelVariant &v, std::string *out, std
 uint32_t pixel_sampler_mask(const Program &p) {
     uint32_t mask = 0;
     for (const Inst &in : p.code)
-        if (in.op == OP_TEXREG2AR || in.op == OP_TEXREG2GB) {
+        if (in.op == OP_TEXREG2AR || in.op == OP_TEXREG2GB || in.op == OP_TEXBEM || in.op == OP_TEXM3X3TEX ||
+            in.op == OP_TEXM3X3VSPEC) {
             mask |= 1u << (in.dst.index & 7);
         } else if (in.op == OP_TEX || in.op == OP_TEXLDL) {
             if (p.major >= 2)
@@ -1168,7 +1302,7 @@ bool pixel_source(const d9sh::Program &p, const d9msl::PixelVariant &v, std::str
          "        float f;\n"
          "        float z = i_fogz;\n"
          "        if (P.fog_mode == 1) f = i_fog;\n"
-         "        else if (P.fog_mode == 2) f = (P.fog_end - z) / (P.fog_end - P.fog_start);\n"
+         "        else if (P.fog_mode == 2) f = P.fog_end == P.fog_start ? (z < P.fog_end ? 1.0 : 0.0) : (P.fog_end - z) / (P.fog_end - P.fog_start);\n"
          "        else if (P.fog_mode == 3) f = exp(-P.fog_density * z);\n"
          "        else f = exp(-(P.fog_density * z) * (P.fog_density * z));\n"
          "        col.rgb = mix(P.fog_color.rgb, col.rgb, clamp(f, 0.0, 1.0));\n"
@@ -1243,7 +1377,7 @@ bool vertex_source(const d9sh::Program &p, std::string *out, std::string *why) {
          ";\n"
          "    o.t0 = ot[0]; o.t1 = ot[1]; o.t2 = ot[2]; o.t3 = ot[3];\n"
          "    o.t4 = ot[4]; o.t5 = ot[5]; o.t6 = ot[6]; o.t7 = ot[7];\n"
-         "    o.fog = ofog.x;\n"
+         "    o.fog = saturate(ofog.x);\n"
          "    o.fogz = opos.z;\n"
          "    return o;\n"
          "}\n";

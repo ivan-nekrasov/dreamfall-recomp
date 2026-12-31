@@ -81,6 +81,7 @@ extern "C" {
 
 #include <vector>
 #include <atomic>
+#include <array>
 #include <thread>
 
 #ifdef __APPLE__
@@ -1495,7 +1496,23 @@ static void test_audio_completion_during_stop() {
     CHECK_EQ(host_audio_is_playing(3), 1);
     host_audio_completed(3, g_fake_last_generation);
     CHECK_EQ(host_audio_is_playing(3), 1);
+    // Setting the pan or the rate it already has leaves it playing.
+    host_audio_set_pan(3, 0);
+    host_audio_set_frequency(3, 0);
+    CHECK_EQ(host_audio_is_playing(3), 1);
     host_audio_stop(3);
+
+    // The next sound on a released channel plays at its own rate: asking for that rate changes nothing.
+    host_audio_set_frequency(3, 22050);
+    host_audio_release(3);
+    host_audio_play(&play);
+    const int scheduled = g_fake_schedules;
+    host_audio_set_frequency(3, 44100);
+    CHECK_EQ(g_fake_schedules, scheduled);
+    host_audio_set_frequency(3, 22050); // and another one does
+    CHECK(g_fake_schedules > scheduled);
+    host_audio_stop(3);
+    host_audio_release(3);
 
     // The whole point: not one node call was made with the channel lock held.
     CHECK_EQ(host_audio_lock_violations(), violations_before);
@@ -8838,6 +8855,16 @@ static void test_fullscreen_edge_presentation() {
         }
     }
     CHECK(host_pointer_confinement_rect({0, 0, 0, 0}).empty());
+    const HostRect whole = host_pointer_confinement_rect({0, 0, 1512, 982}, true);
+    CHECK(whole.x == 0 && whole.y == 0 && whole.w == 1512 && whole.h == 982);
+    // The presenter's beat on a 120 Hz display: no limit, 120 and 60; and 60 on a 60 Hz one.
+    const double hz120 = 1.0 / 120, hz60 = 1.0 / 60;
+    CHECK_NEAR(host_pacing_period(hz120, 0), hz120, 1e-9);
+    CHECK_NEAR(host_pacing_period(hz120, 120), hz120, 1e-9);
+    CHECK_NEAR(host_pacing_period(hz120, 60), hz60, 1e-9);
+    CHECK_NEAR(host_pacing_period(hz60, 60), hz60, 1e-9);
+    CHECK_NEAR(host_pacing_period(hz60, 0), hz60, 1e-9);
+    CHECK_NEAR(host_pacing_period(0, 0), hz60, 1e-9);
     CHECK_EQ(host_confined_pointer_pixel(5, 0, 0, 0), 0);
 }
 
@@ -10981,6 +11008,42 @@ static void test_d3d9_gpu_renderer() {
     host_d9_draw(&d);
     d9_pixel(RT, 3, 3, p);
     CHECK_EQ(p[1], 0); // still blue
+
+    // A scissor rectangle beside the target passes nothing, and Metal is never handed an empty one.
+    pl.rs[174] = 1;
+    d.inline_vertices = (const uint8_t *)ccw;
+    pl.rs[7] = 0;
+    for (const auto &r : {std::array<int32_t, 4>{-50, -50, -10, -10}, {5000, 5000, 5100, 5100}, {3, 3, 3, 8}, {6, 6, 2, 2}}) {
+        std::copy(r.begin(), r.end(), d.scissor);
+        host_d9_draw(&d);
+        d9_pixel(RT, 3, 3, p);
+        CHECK_EQ(p[1], 0); // no white
+    }
+    const int32_t corner[4] = {-4, -4, 2, 2};
+    std::copy(corner, corner + 4, d.scissor);
+    host_d9_draw(&d);
+    d9_pixel(RT, 1, 1, p);
+    CHECK_EQ(p[1], 255);
+    d9_pixel(RT, 3, 3, p);
+    CHECK_EQ(p[1], 0);
+    // A game that waits for a query inside the frame gets its answer without a Present.
+    pl.rs[174] = 0;
+    host_d9_query_begin(3);
+    host_d9_draw(&d);
+    host_d9_query_end(3);
+    uint32_t waited = 99;
+    int answer = 0;
+    for (int spins = 0; spins < 2000 && !(answer = host_d9_query_result(3, &waited)); ++spins)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(answer == 1 && waited == 64);
+    host_d9_query_drop(3);
+    pl.rs[7] = 1;
+    const float restore[4] = {0, 0, 1, 1};
+    d.vconst = restore;
+    d.inline_vertices = (const uint8_t *)ccw;
+    host_d9_draw(&d); // blue at 0.25 again
+    d.vconst = white;
+    d.inline_vertices = (const uint8_t *)far_tri;
 
     // Occlusion queries count the samples that pass: none for the hidden
     // triangle, all 64 per draw for a nearer one that covers the target.

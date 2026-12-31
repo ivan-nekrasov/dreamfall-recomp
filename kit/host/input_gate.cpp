@@ -957,6 +957,15 @@ HitResult host_gate_window_pointer(int32_t x, int32_t y, int32_t *dx, int32_t *d
     return hit;
 }
 
+bool host_gate_guest_to_drawable(int32_t gx, int32_t gy, double *x, double *y) {
+    take_layout();
+    if (g_layout.drawable_w <= 0 || g_layout.guest_w <= 0 || g_layout.guest_h <= 0 || g_layout.scene.scale_x <= 0)
+        return false;
+    *x = g_layout.scene.offset_x + (std::clamp(gx, 0, g_layout.guest_w - 1) + 0.5) * g_layout.scene.scale_x;
+    *y = g_layout.scene.offset_y + (std::clamp(gy, 0, g_layout.guest_h - 1) + 0.5) * g_layout.scene.scale_y;
+    return true;
+}
+
 bool host_gate_window_motion(int32_t x, int32_t y, double dx, double dy, HitResult *hit) {
     int32_t gx, gy;
     *hit = host_gate_window_pointer(x, y, &gx, &gy);

@@ -15,6 +15,11 @@
 // which is what the drawing work needs next.
 //
 // Nothing here rasterizes. No pixels are produced by this file yet.
+#include "d3d9_asm.h"
+#include "d3d9_ffp.h"
+#include <array>
+#include <map>
+#include <set>
 #include "com.h"
 #include "dx.h"
 #include "../runtime/guest.h"
@@ -29,6 +34,8 @@
 #include "d3d9_shader.h"
 #include "d3d9_volume.h"
 #include "host_d9.h"
+#include "game_config.h"
+#include "../runtime/mods_seam.h"
 #include <unordered_map>
 #include <map>
 #include <tuple>
@@ -84,6 +91,7 @@ static bool gpu_on();
 static HostD9Target gpu_target(ComObj *dev);
 static void target_viewport(ComObj *dev, const HostD9Target &t, int32_t vp[4]);
 static void gpu_target_drawn(ComObj *dev, bool color, bool depth);
+static void note_presented(uint32_t backbuffer);
 static void gpu_sync(ComObj *o);
 
 // One scratch block for structures a method fills in for the guest.
@@ -147,25 +155,56 @@ void D9_GetAdapterIdentifier(X86 *c) {
     com_ret(c, D3D_OK9);
 }
 
-void D9_GetAdapterModeCount(X86 *c) {
-    set_eax(c, 1);
+// The sizes a monitor of this Mac's screen would list, smallest first, ending with the screen's own.
+static const std::vector<std::pair<uint32_t, uint32_t>> &display_modes() {
+    static const std::vector<std::pair<uint32_t, uint32_t>> modes = [] {
+        int32_t w = 0, h = 0;
+        // No Mac has a smaller screen: a run without a window reports the guest's own mode here.
+        if (!host_display_screen(&w, &h) || w < 1024 || h < 768) {
+            w = 1280;
+            h = 960;
+        }
+        std::vector<std::pair<uint32_t, uint32_t>> m;
+        static const uint16_t known[][2] = {
+            {640, 480},   {800, 600},   {1024, 768},  {1152, 864},  {1280, 720},  {1280, 800},  {1280, 960},
+            {1280, 1024}, {1366, 768},  {1440, 900},  {1600, 900},  {1600, 1200}, {1680, 1050}, {1920, 1080},
+            {1920, 1200}, {1920, 1440}, {2560, 1440}, {2560, 1600}, {2880, 1800}, {3840, 2160}};
+        for (const auto &k : known)
+            if (k[0] <= w && k[1] <= h)
+                m.push_back({k[0], k[1]});
+        const std::pair<uint32_t, uint32_t> own{(uint32_t)w, (uint32_t)h};
+        if (std::find(m.begin(), m.end(), own) == m.end())
+            m.push_back(own);
+        return m;
+    }();
+    return modes;
 }
-
-// D3DDISPLAYMODE: width, height, refresh rate, format. X8R8G8B8 is 22.
-static void put_display_mode(uint32_t p) {
-    if (!p)
+// D3DDISPLAYMODE: width, height, refresh rate, format.
+static void put_display_mode(uint32_t p, std::pair<uint32_t, uint32_t> size, uint32_t format) {
+    if (!p || !gm_valid(p, 16))
         return;
-    wr32(p + 0, 1280);
-    wr32(p + 4, 960);
+    wr32(p + 0, size.first);
+    wr32(p + 4, size.second);
     wr32(p + 8, 60);
-    wr32(p + 12, 22);
+    wr32(p + 12, format);
 }
+// (this, Adapter, Format): the 32-bit formats a display takes, A8R8G8B8 (21) and X8R8G8B8 (22).
+void D9_GetAdapterModeCount(X86 *c) {
+    const uint32_t format = arg(c, 2);
+    set_eax(c, arg(c, 1) == 0 && (format == 21 || format == 22) ? (uint32_t)display_modes().size() : 0);
+}
+// (this, Adapter, Format, Mode, pMode)
 void D9_EnumAdapterModes(X86 *c) {
-    put_display_mode(arg(c, 4));
+    const uint32_t mode = arg(c, 3);
+    if (arg(c, 1) || mode >= display_modes().size() || !arg(c, 4)) {
+        com_ret(c, D3DERR_INVALIDCALL);
+        return;
+    }
+    put_display_mode(arg(c, 4), display_modes()[mode], arg(c, 2));
     com_ret(c, D3D_OK9);
 }
 void D9_GetAdapterDisplayMode(X86 *c) {
-    put_display_mode(arg(c, 2));
+    put_display_mode(arg(c, 2), display_modes().back(), 22);
     com_ret(c, D3D_OK9);
 }
 void D9_CheckDeviceType(X86 *c) {
@@ -305,6 +344,7 @@ void D9_GetAdapterMonitor(X86 *c) {
     set_eax(c, 1); // a non-null HMONITOR
 }
 
+static bool present_interval_waits(uint32_t present);
 void D9_CreateDevice(X86 *c) {
     ComObj *d3d = this_d3d9(c);
     uint32_t present = arg(c, 5), out = arg(c, 6);
@@ -337,6 +377,7 @@ void D9_CreateDevice(X86 *c) {
         dev->bpp = 32;
         dev->hwnd = rd32(present + 28);
         dev->samples = multisample_count(rd32(present + 16), rd32(present + 20));
+        dev->present_vsync = present_interval_waits(present);
     }
     uint32_t view = com_view(dev, IF_D3DDEVICE9);
     if (!view) {
@@ -356,7 +397,7 @@ void D9_CreateDevice(X86 *c) {
             pl.states_changed();
         }
     }
-    LOGW("d3d9: CreateDevice %ux%u, window %08x, %s renderer", dev->width, dev->height, dev->hwnd,
+    LOGW("d3d9: CreateDevice %ux%u, flags %x, window %08x, %s renderer", dev->width, dev->height, arg(c, 4), dev->hwnd,
          host_d9_active() ? "GPU" : "CPU");
     com_out_ptr(out, view);
     com_ret(c, D3D_OK9);
@@ -381,11 +422,11 @@ static ComObj *device_depthbuffer(ComObj *dev);
     }
 
 D9_STUB(EvictManagedResources, 1)
-D9_STUB(GetDisplayMode, 3)
+void Dev_GetDisplayMode(X86 *c);
 D9_STUB(GetCreationParameters, 2)
-D9_STUB(SetCursorProperties, 4)
-D9_STUB(SetCursorPosition, 4)
-D9_STUB(ShowCursor, 2)
+void Dev_SetCursorProperties(X86 *c);
+void Dev_SetCursorPosition(X86 *c);
+void Dev_ShowCursor(X86 *c);
 D9_STUB(CreateAdditionalSwapChain, 3)
 D9_STUB(GetSwapChain, 3)
 D9_STUB(GetRasterStatus, 3)
@@ -414,22 +455,22 @@ void Dev_GetGammaRamp(X86 *c) {
     com_ret(c, D3D_OK9);
 }
 void Dev_CreateVolumeTexture(X86 *c);
-D9_STUB(UpdateSurface, 5)
+void Dev_UpdateSurface(X86 *c);
 void Dev_UpdateTexture(X86 *c);
 void Dev_GetRenderTargetData(X86 *c);
-D9_STUB(GetFrontBufferData, 3)
-D9_STUB(ColorFill, 4)
+void Dev_GetFrontBufferData(X86 *c);
+void Dev_ColorFill(X86 *c);
 void Dev_GetRenderTarget(X86 *c);
-D9_STUB(GetTransform, 3)
+void Dev_GetTransform(X86 *c);
 D9_STUB(MultiplyTransform, 3)
-D9_STUB(SetMaterial, 2)
-D9_STUB(GetMaterial, 2)
+void Dev_SetMaterial(X86 *c);
+void Dev_GetMaterial(X86 *c);
 D9_STUB(SetLight, 3)
 D9_STUB(GetLight, 3)
 D9_STUB(LightEnable, 3)
 D9_STUB(GetLightEnable, 3)
-D9_STUB(SetClipPlane, 3)
-D9_STUB(GetClipPlane, 3)
+void Dev_SetClipPlane(X86 *c);
+void Dev_GetClipPlane(X86 *c);
 void Dev_GetRenderState(X86 *c);
 D9_STUB(CreateStateBlock, 3)
 D9_STUB(BeginStateBlock, 1)
@@ -437,7 +478,7 @@ D9_STUB(EndStateBlock, 2)
 D9_STUB(SetClipStatus, 2)
 D9_STUB(GetClipStatus, 2)
 void Dev_GetTexture(X86 *c);
-D9_STUB(GetTextureStageState, 4)
+void Dev_GetTextureStageState(X86 *c);
 void Dev_GetSamplerState(X86 *c);
 D9_STUB(ValidateDevice, 2)
 D9_STUB(SetPaletteEntries, 3)
@@ -451,24 +492,24 @@ D9_STUB(SetNPatchMode, 2)
 D9_STUB(GetNPatchMode, 1)
 D9_STUB(ProcessVertices, 6)
 void Dev_GetVertexDeclaration(X86 *c);
-D9_STUB(SetFVF, 2)
-D9_STUB(GetFVF, 2)
-D9_STUB(CreateVertexShader, 3)
-D9_STUB(SetVertexShader, 2)
-D9_STUB(GetVertexShader, 2)
+void Dev_SetFVF(X86 *c);
+void Dev_GetFVF(X86 *c);
+void Dev_CreateVertexShader(X86 *c);
+void Dev_SetVertexShader(X86 *c);
+void Dev_GetVertexShader(X86 *c);
 D9_STUB(GetVertexShaderConstantF, 4)
-D9_STUB(SetVertexShaderConstantI, 4)
-D9_STUB(GetVertexShaderConstantI, 4)
+void Dev_SetVertexShaderConstantI(X86 *c);
+void Dev_GetVertexShaderConstantI(X86 *c);
 D9_STUB(GetStreamSource, 5)
 D9_STUB(SetStreamSourceFreq, 3)
 D9_STUB(GetStreamSourceFreq, 3)
 D9_STUB(GetIndices, 2)
-D9_STUB(CreatePixelShader, 3)
-D9_STUB(SetPixelShader, 2)
-D9_STUB(GetPixelShader, 2)
+void Dev_CreatePixelShader(X86 *c);
+void Dev_SetPixelShader(X86 *c);
+void Dev_GetPixelShader(X86 *c);
 D9_STUB(GetPixelShaderConstantF, 4)
-D9_STUB(SetPixelShaderConstantI, 4)
-D9_STUB(GetPixelShaderConstantI, 4)
+void Dev_SetPixelShaderConstantI(X86 *c);
+void Dev_GetPixelShaderConstantI(X86 *c);
 D9_STUB(DrawRectPatch, 4)
 D9_STUB(DrawTriPatch, 4)
 D9_STUB(DeletePatch, 2)
@@ -494,6 +535,10 @@ static void device_forget_buffers(ComObj *dev);
 // (this, pPresentationParameters): new back buffer and depth buffer at the
 // new size; every resource the game made itself survives, as with
 // D3DPOOL_MANAGED.
+// PresentationInterval at 52: IMMEDIATE is 0x80000000; DEFAULT (0) and ONE to FOUR wait for the display.
+static bool present_interval_waits(uint32_t present) {
+    return gm_valid(present, 56) && rd32(present + 52) != 0x80000000u;
+}
 void Dev_Reset(X86 *c) {
     ComObj *dev = this_device9(c);
     uint32_t present = arg(c, 1);
@@ -504,6 +549,7 @@ void Dev_Reset(X86 *c) {
     dev->width = rd32(present + 0);
     dev->height = rd32(present + 4);
     dev->samples = multisample_count(rd32(present + 16), rd32(present + 20));
+    dev->present_vsync = present_interval_waits(present);
     // Test159: Reset drops the device's bindings of render targets 1-3 and puts the new back buffer on 0.
     for (uint32_t i = 1; i < 4; ++i)
         bind_color_target(dev, i, nullptr);
@@ -514,6 +560,15 @@ void Dev_Reset(X86 *c) {
     dev->present_locked = -1;
     ComObj *bb = device_backbuffer(dev);
     D9Pipeline &pl = d9_pipeline(dev->id);
+    // Reset puts every state back to its default and unbinds shaders, textures, streams and the
+    // declaration: a game that caches states starts its cache afresh here. The bound targets are
+    // counted references, which bind_color_target below replaces.
+    uint32_t bound_targets[4];
+    memcpy(bound_targets, pl.color_target, sizeof bound_targets);
+    pl = D9Pipeline();
+    memcpy(pl.color_target, bound_targets, sizeof bound_targets);
+    pl.states_changed();
+    dev->current_viewport = dev->texture_handle = dev->back_obj = dev->front_obj = 0;
     bind_color_target(dev, 0, bb);
     pl.viewport_set = false;
     pl.scissor[0] = pl.scissor[1] = 0;
@@ -630,6 +685,7 @@ void Dev_Clear(X86 *c) {
         float z;
         uint32_t zbits = arg(c, 5);
         memcpy(&z, &zbits, 4);
+        z = z > 0.0f ? std::min(z, 1.0f) : 0.0f; // all a depth buffer can hold; Dreamfall passes -1024 at times
         host_d9_clear(&target, vp, (uint32_t)(rs.size() / 4), rs.empty() ? nullptr : rs.data(),
                       flags, color, z, arg(c, 6));
         gpu_target_drawn(dev, flags & 1u, flags & 6u);
@@ -670,14 +726,34 @@ void Dev_Clear(X86 *c) {
 // (this, pSourceRect, pDestRect, hDestWindowOverride, pDirtyRegion). The back
 // buffer goes to the host as a 32-bit frame: the first thing this module puts
 // on screen.
+#ifdef RECOMP_HOOK_WIDE_RATIOS
+// A game that knows only a few screen shapes keeps their ratios as constants; the picture's own goes in their place.
+static void true_proportions(const ComObj *dev) {
+    static const uint32_t at[] = RECOMP_HOOK_WIDE_RATIOS;
+    static float own[RECOMP_HOOK_WIDE_RATIOS_COUNT] = {};
+    if (!own[0])
+        for (size_t i = 0; i < std::size(at); ++i)
+            own[i] = rdf32(at[i]);
+    const bool on = dev->height && mods_core_setting("improved", 0) && mods_core_setting("proportions", 0);
+    for (size_t i = 0; i < std::size(at); ++i)
+        if (const float want = on ? float(dev->width) / float(dev->height) : own[i]; rdf32(at[i]) != want)
+            wrf32(at[i], want);
+}
+#endif
 void Dev_Present(X86 *c) {
     ComObj *dev = this_device9(c);
     if (dev) {
-        const int fps = recomp_env("PIN_CLOCK") ? 0 : mods_display_fps();
+#ifdef RECOMP_HOOK_WIDE_RATIOS
+        true_proportions(dev);
+#endif
+        int fps = recomp_env("PIN_CLOCK") ? 0 : mods_display_fps();
         // 3.0.2: when the presenter paces at the limit itself (60 on a 120 Hz or 60 Hz display), follow its refresh
         // slots on its clock (SlotPacer, frame_deadline.h); RECOMP_PRESENT_OWN_CLOCK=1 keeps the separate clock (A/B).
         double pnow = 0, pperiod = 0;
         static const bool own_clock = recomp_env("PRESENT_OWN_CLOCK") != nullptr;
+        // Without a limit of ours the game's own vertical synchronization decides.
+        if (fps == 0 && dev->present_vsync && !recomp_env("PIN_CLOCK") && host_present_slot_clock(&pnow, &pperiod))
+            fps = (int)std::lround(1.0 / pperiod);
         const int locked = fps > 0 && !own_clock && host_present_slot_clock(&pnow, &pperiod) &&
                            std::fabs(pperiod * fps - 1.0) < 0.03;
         if (fps != dev->present_fps || locked != dev->present_locked) {
@@ -715,7 +791,9 @@ void Dev_Present(X86 *c) {
         static int64_t pace_t0 = 0;
         static uint64_t pace_u0 = 0, pace_d0 = 0, pace_r0 = 0;
         const int64_t pace_now = os_monotonic_ns();
-        if (!pace_t0 || pace_now - pace_t0 >= 60000000000LL) {
+        static const int64_t pace_every =
+            1000000000LL * (recomp_env("PACE_SECONDS") ? std::max(1, atoi(recomp_env("PACE_SECONDS"))) : 60);
+        if (!pace_t0 || pace_now - pace_t0 >= pace_every) {
             const uint64_t u = host_present_unique_completed(), d = host_present_drops(), r = host_present_repeats();
             if (pace_t0 && u >= pace_u0)
                 LOGW("d3d9: frame pacing, last %.0f s: %llu frames shown (%.2f fps), %llu dropped, %llu repeated (%s)",
@@ -731,6 +809,7 @@ void Dev_Present(X86 *c) {
         ddraw_external_present_begin();
         host_present(nullptr, (int)bb->width, (int)bb->height, 32, nullptr, (int)bb->pitch);
         host_d9_present(bb->id, bb->width, bb->height);
+        note_presented(bb->id);
         ddraw_external_present_end();
         // Test86 HDR: the core mod's pre-HUD scene marker (private render state 250) lasts one frame.
         if (dev) {
@@ -799,6 +878,29 @@ static uint8_t *resource_bytes(ComObj *o) {
 static void gpu_before_lock(ComObj *s);
 static void gpu_after_unlock(ComObj *o, uint32_t lo, uint32_t hi);
 static void gpu_forget(ComObj *o);
+static uint32_t dxt_block_bytes(uint32_t fmt);
+
+// LockRect's pRect: the byte offset of its corner. False for a rectangle that is not inside the surface, or
+// not on block boundaries of a compressed one.
+static bool lock_offset(const ComObj *s, uint32_t rect, uint32_t *offset) {
+    *offset = 0;
+    if (!rect)
+        return true;
+    if (!gm_valid(rect, 16))
+        return false;
+    const int32_t l = (int32_t)rd32(rect), t = (int32_t)rd32(rect + 4), r = (int32_t)rd32(rect + 8),
+                  b = (int32_t)rd32(rect + 12);
+    if (l < 0 || t < 0 || r <= l || b <= t || r > (int32_t)s->width || b > (int32_t)s->height)
+        return false;
+    if (const uint32_t block = dxt_block_bytes(s->rmask)) {
+        if ((l | t) & 3)
+            return false;
+        *offset = uint32_t(t / 4) * s->pitch + uint32_t(l / 4) * block;
+    } else {
+        *offset = uint32_t(t) * s->pitch + uint32_t(l) * (s->bpp / 8);
+    }
+    return true;
+}
 
 static uint32_t stage_lock(ComObj *o) {
     if (!o || o->blob.empty())
@@ -816,10 +918,23 @@ static uint32_t stage_lock(ComObj *o) {
     return o->pixels;
 }
 
+// Surfaces a movie player has written a frame into; the renderer may enlarge those better than a texture filter does.
+static uint32_t video_copy_address = 0;
+void d3d9_note_video_copy(uint32_t address) {
+    video_copy_address = address;
+}
+static std::set<uint32_t> &video_surfaces() {
+    static auto *v = new std::set<uint32_t>();
+    return *v;
+}
 static void stage_unlock(ComObj *o) {
     if (!o || o->lock_count <= 0)
         return;
     if (--o->lock_count == 0 && o->pixels) {
+        if (video_copy_address >= o->pixels && video_copy_address - o->pixels < o->blob.size()) {
+            video_surfaces().insert(o->id);
+            video_copy_address = 0;
+        }
         memcpy(o->blob.data(), gm_ptr(o->pixels), o->blob.size());
         heap_free(o->pixels);
         o->pixels = 0;
@@ -829,8 +944,11 @@ static void stage_unlock(ComObj *o) {
 }
 
 static void readback_forget(ComObj *o);
+static void private_data_forget(uint32_t id);
 static void d3d9_resource_destroy(ComObj *o) {
+    private_data_forget(o->id);
     readback_forget(o);
+    video_surfaces().erase(o->id);
     if (o->pixels)
         heap_free(o->pixels);
     o->pixels = 0;
@@ -980,6 +1098,31 @@ static GpuMirror &mirror_of(ComObj *o) {
     return m;
 }
 // D3DUSAGE of every texture and surface, by id.
+// What a resource was created with, for the descriptions a game reads back. A game trusts Pool there:
+// it recreates its default-pool resources after a Reset and leaves the managed ones alone.
+struct ResourceInfo {
+    uint32_t usage = 0, pool = 0, multisample = 0, quality = 0;
+};
+static std::unordered_map<uint32_t, ResourceInfo> &resource_info() {
+    static auto *m = new std::unordered_map<uint32_t, ResourceInfo>();
+    return *m;
+}
+// A texture's levels and faces answer for their texture.
+static ResourceInfo resource_info_of(ComObj *o) {
+    auto it = resource_info().find(o->id);
+    if (it == resource_info().end() && o->kind == K_D3D9SURFACE && o->front_obj)
+        it = resource_info().find(o->front_obj);
+    if (it != resource_info().end())
+        return it->second;
+    auto u = resource_usage().find(o->id);
+    return {u == resource_usage().end() ? 0u : u->second, 0, 0, 0};
+}
+// D3DSURFACE_DESC: Format, Type (D3DRTYPE_SURFACE), Usage, Pool, MultiSampleType, Quality, Width, Height.
+static void put_surface_desc(uint32_t d, ComObj *of, uint32_t format, uint32_t w, uint32_t h) {
+    const ResourceInfo i = resource_info_of(of);
+    const uint32_t v[8] = {format ? format : 22u, 1, i.usage, i.pool, i.multisample, i.quality, w, h};
+    memcpy(gm_ptr(d), v, sizeof v);
+}
 static std::unordered_map<uint32_t, uint32_t> &resource_usage() {
     static auto *m = new std::unordered_map<uint32_t, uint32_t>();
     return *m;
@@ -1154,6 +1297,8 @@ static void gpu_sync(ComObj *o) {
                                        s->pitch);
         } else {
             host_d9_texture_upload(o->id, r.face, r.level, resource_bytes(s), s->pitch);
+            if (!slot && video_surfaces().count(s->id))
+                host_d9_texture_video(o->id);
         }
     }
 }
@@ -1198,7 +1343,15 @@ static void gpu_after_unlock(ComObj *o, uint32_t lo, uint32_t hi) {
     if (slot < it->second.cpu_dirty.size())
         it->second.cpu_dirty[slot] = 1;
 }
+static uint32_t g_presented = 0;           // the back buffer last shown
+static bool g_drawn_since_present = false; // and whether it has been drawn into since
+static void note_presented(uint32_t backbuffer) {
+    g_presented = backbuffer;
+    g_drawn_since_present = false;
+}
 static void gpu_drawn_into(ComObj *s) {
+    if (s && s->id == g_presented)
+        g_drawn_since_present = true;
     if (!s)
         return;
     uint32_t slot;
@@ -1252,6 +1405,7 @@ static void gpu_forget(ComObj *o) {
         gpu_mirrors().erase(it);
     }
     resource_usage().erase(o->id);
+    resource_info().erase(o->id);
 }
 
 // (this, Length, Usage, FVF, Pool, ppVertexBuffer, pSharedHandle)
@@ -1271,6 +1425,7 @@ void Dev_CreateVertexBuffer(X86 *c) {
     }
     vb->dev_d3d = dev->id;
     vb->buf_bytes = bytes;
+    resource_info()[vb->id] = {arg(c, 2), arg(c, 4), 0, 0};
     uint32_t view_ = com_view(vb, IF_D3DVERTEXBUFFER9);
     if (!view_) {
         com_release(vb);
@@ -1298,6 +1453,7 @@ void Dev_CreateIndexBuffer(X86 *c) {
     }
     ib->dev_d3d = dev->id;
     ib->buf_bytes = bytes;
+    resource_info()[ib->id] = {arg(c, 2), arg(c, 4), 0, 0};
     ib->rmask = arg(c, 3) == 102 ? 4 : 2; // D3DFMT_INDEX32 or D3DFMT_INDEX16
     uint32_t view_ = com_view(ib, IF_D3DINDEXBUFFER9);
     if (!view_) {
@@ -1337,6 +1493,7 @@ void Dev_CreateTexture(X86 *c) {
     tex->rmask = fmt;
     uint32_t usage = arg(c, 4);
     resource_usage()[tex->id] = usage & (USAGE_RENDERTARGET | USAGE_DEPTHSTENCIL);
+    resource_info()[tex->id] = {usage, arg(c, 6), 0, 0};
     for (uint32_t l = 0; l < levels && l < 16; ++l) {
         ComObj *s = make_surface(dev, std::max(w >> l, 1u), std::max(h >> l, 1u), fmt);
         if (!s)
@@ -1375,6 +1532,7 @@ void Dev_CreateCubeTexture(X86 *c) {
     tex->caps = 1;                              // a cube map
     tex->pal_flags = arg(c, 2) ? arg(c, 2) : 1; // levels, reusing a field cubes do not use
     resource_usage()[tex->id] = arg(c, 3) & (USAGE_RENDERTARGET | USAGE_DEPTHSTENCIL);
+    resource_info()[tex->id] = {arg(c, 3), arg(c, 5), 0, 0};
     uint32_t view = com_view(tex, IF_D3DCUBETEXTURE9);
     if (!view) {
         com_release(tex);
@@ -1402,6 +1560,10 @@ static void create_surface_method(X86 *c, uint32_t out_index, uint32_t fmt_index
     if (out_index == 7)
         s->samples = multisample_count(arg(c, 4), arg(c, 5));
     resource_usage()[s->id] = usage;
+    if (out_index == 7) // always the default pool
+        resource_info()[s->id] = {usage, 0, arg(c, 4), arg(c, 5)};
+    else // an off-screen plain surface names its pool
+        resource_info()[s->id] = {usage, arg(c, 4), 0, 0};
     uint32_t view_ = com_view(s, IF_D3DSURFACE9);
     if (!view_) {
         com_release(s);
@@ -1747,6 +1909,7 @@ void Dev_SetVertexDeclaration(X86 *c) {
     if (dev) {
         dev->current_viewport = (d && d->kind == K_D3D9DECL) ? d->id : 0;
         d9_pipeline(dev->id).declaration = dev->current_viewport;
+        d9_pipeline(dev->id).fvf = 0;
     }
     com_ret(c, D3D_OK9);
 }
@@ -2011,9 +2174,501 @@ static void reject_draw(ComObj *dev, const HostD9Draw &attempt, uint32_t reason)
     host_d9_rejected_draw(&d);
 }
 
+// ---- Shader objects -------------------------------------------------------
+// The tokens live in a shared block the pipeline points at, so binding is a pointer copy and a
+// shader released while bound keeps drawing.
+static std::unordered_map<uint32_t, D9ShaderBytes> &shader_bytes() {
+    static auto *m = new std::unordered_map<uint32_t, D9ShaderBytes>();
+    return *m;
+}
+static void surface_to_rgba(ComObj *s, std::vector<uint8_t> &out);
+static void create_shader(X86 *c, ComKind kind, ComIface iface) {
+    ComObj *dev = this_device9(c);
+    const uint32_t code = arg(c, 1), out = arg(c, 2);
+    if (!dev || !code || !out || !gm_valid(code, 4)) {
+        com_ret(c, D3DERR_INVALIDCALL);
+        return;
+    }
+    const uint32_t version = rd32(code), want = kind == K_D3D9VSHADER ? 0xfffe : 0xffff;
+    uint32_t n = 1;
+    while (n < 65536 && gm_valid(code + 4 * n, 4) && rd32(code + 4 * n) != 0x0000ffff) {
+        const uint32_t t = rd32(code + 4 * n);
+        const uint32_t major = (version >> 8) & 0xff, op = t & 0xffff;
+        if (op == 0xfffe && !(t & 0x80000000u))
+            n += 1 + ((t >> 16) & 0x7fff);
+        else if (major >= 2 && !(t & 0x80000000u))
+            n += 1 + ((t >> 24) & 0xf);
+        else if (major < 2 && op == 81 && !(t & 0x80000000u))
+            n += 6; // def: a register and four floats, which may look like anything
+        else
+            ++n;
+    }
+    if (version >> 16 != want || n >= 65536 || !gm_valid(code, 4 * (n + 1))) {
+        LOGW("d3d9: shader refused: version %08x, %u tokens", version, n);
+        com_ret(c, D3DERR_INVALIDCALL);
+        return;
+    }
+    ComObj *o = com_new(kind);
+    if (!o) {
+        com_ret(c, E_OUTOFMEMORY);
+        return;
+    }
+    o->dev_d3d = dev->id;
+    const uint8_t *p = gm_ptr(code);
+    shader_bytes()[o->id].bytes = std::make_shared<const std::vector<uint8_t>>(p, p + 4 * (n + 1));
+    const uint32_t view = com_view(o, iface);
+    if (!view) {
+        com_release(o);
+        com_ret(c, E_OUTOFMEMORY);
+        return;
+    }
+    com_out_ptr(out, view);
+    com_ret(c, D3D_OK9);
+}
+void Dev_CreateVertexShader(X86 *c) {
+    create_shader(c, K_D3D9VSHADER, IF_D3DVERTEXSHADER9);
+}
+void Dev_CreatePixelShader(X86 *c) {
+    create_shader(c, K_D3D9PSHADER, IF_D3DPIXELSHADER9);
+}
+static void set_shader(X86 *c, bool vertex) {
+    ComObj *dev = this_device9(c);
+    ComObj *o = arg(c, 1) ? com_this(arg(c, 1)) : nullptr;
+    if (!dev || (arg(c, 1) && (!o || o->kind != (vertex ? K_D3D9VSHADER : K_D3D9PSHADER)))) {
+        com_ret(c, D3DERR_INVALIDCALL);
+        return;
+    }
+    D9Pipeline &pl = d9_pipeline(dev->id);
+    const D9ShaderBytes bytes = o ? shader_bytes()[o->id] : D9ShaderBytes{};
+    const uint64_t key = o ? (uint64_t)d9sh::code_key(bytes.data(), bytes.size()) : 0;
+    (vertex ? pl.vs : pl.ps) = bytes;
+    (vertex ? pl.vs_key : pl.ps_key) = key;
+    (vertex ? pl.vs_object : pl.ps_object) = o ? o->id : 0;
+    (vertex ? pl.vbinder : pl.pbinder) = {};
+    pl.label = nullptr;
+    com_ret(c, D3D_OK9);
+}
+void Dev_SetVertexShader(X86 *c) {
+    set_shader(c, true);
+}
+void Dev_SetPixelShader(X86 *c) {
+    set_shader(c, false);
+}
+static void get_shader(X86 *c, bool vertex) {
+    ComObj *dev = this_device9(c);
+    const uint32_t out = arg(c, 1);
+    if (!dev || !out) {
+        com_ret(c, D3DERR_INVALIDCALL);
+        return;
+    }
+    const D9Pipeline &pl = d9_pipeline(dev->id);
+    ComObj *o = com_get(vertex ? pl.vs_object : pl.ps_object);
+    if (o)
+        com_addref(o);
+    wr32(out, o ? com_view(o, vertex ? IF_D3DVERTEXSHADER9 : IF_D3DPIXELSHADER9) : 0);
+    com_ret(c, D3D_OK9);
+}
+void Dev_GetVertexShader(X86 *c) {
+    get_shader(c, true);
+}
+void Dev_GetPixelShader(X86 *c) {
+    get_shader(c, false);
+}
+// (this, pData, pSizeOfData)
+void Shader_GetFunction(X86 *c) {
+    ComObj *o = com_this_arg(c);
+    const uint32_t data = arg(c, 1), size = arg(c, 2);
+    if (!o || !size) {
+        com_ret(c, D3DERR_INVALIDCALL);
+        return;
+    }
+    const D9ShaderBytes &b = shader_bytes()[o->id];
+    if (data && rd32(size) >= b.size())
+        memcpy(gm_ptr(data), b.data(), b.size());
+    wr32(size, (uint32_t)b.size());
+    com_ret(c, D3D_OK9);
+}
+static void shader_destroy(ComObj *o) {
+    shader_bytes().erase(o->id);
+}
+
+// ---- FVF codes ------------------------------------------------------------
+static std::vector<uint8_t> fvf_declaration(uint32_t fvf) {
+    std::vector<uint8_t> d;
+    uint16_t offset = 0;
+    auto add = [&](uint8_t type, uint8_t bytes, uint8_t usage, uint8_t index) {
+        const uint8_t e[8] = {0, 0, uint8_t(offset), uint8_t(offset >> 8), type, 0, usage, index};
+        d.insert(d.end(), e, e + 8);
+        offset = uint16_t(offset + bytes);
+    };
+    const uint32_t position = fvf & 0x400e;
+    if (position == 0x4002)
+        add(3, 16, 0, 0); // XYZW
+    else if (position == 0x004)
+        add(3, 16, 9, 0); // XYZRHW
+    else if (position) {
+        add(2, 12, 0, 0);
+        uint32_t weights = position >= 0x006 ? (position - 0x004) / 2 : 0;
+        if (weights && (fvf & 0x9000)) { // the last one holds indices
+            --weights;
+            if (weights)
+                add(uint8_t(weights - 1), uint8_t(4 * weights), 1, 0);
+            add(fvf & 0x8000 ? 4 : 5, 4, 2, 0);
+        } else if (weights) {
+            add(uint8_t(std::min(weights, 4u) - 1), uint8_t(4 * weights), 1, 0);
+        }
+    }
+    if (fvf & 0x10)
+        add(2, 12, 3, 0);
+    if (fvf & 0x20)
+        add(0, 4, 4, 0);
+    if (fvf & 0x40)
+        add(4, 4, 10, 0);
+    if (fvf & 0x80)
+        add(4, 4, 10, 1);
+    static const uint8_t type[4] = {1, 2, 3, 0}, size[4] = {8, 12, 16, 4};
+    for (uint32_t i = 0; i < std::min((fvf >> 8) & 0xfu, 8u); ++i)
+        add(type[(fvf >> (16 + 2 * i)) & 3], size[(fvf >> (16 + 2 * i)) & 3], 5, uint8_t(i));
+    const uint8_t end[8] = {0xff, 0, 0, 0, 17, 0, 0, 0};
+    d.insert(d.end(), end, end + 8);
+    return d;
+}
+void Dev_SetFVF(X86 *c) {
+    ComObj *dev = this_device9(c);
+    const uint32_t fvf = arg(c, 1);
+    if (dev && fvf) {
+        static auto *known = new std::unordered_map<uint32_t, uint32_t>();
+        uint32_t &id = (*known)[fvf];
+        ComObj *d = com_get(id);
+        if (!d || d->kind != K_D3D9DECL || d->dev_d3d != dev->id) {
+            d = com_new(K_D3D9DECL);
+            if (d) {
+                d->dev_d3d = dev->id;
+                d->blob = fvf_declaration(fvf);
+                id = d->id;
+            }
+        }
+        if (d) {
+            dev->current_viewport = d->id;
+            D9Pipeline &pl = d9_pipeline(dev->id);
+            pl.declaration = d->id;
+            pl.fvf = fvf;
+        }
+    }
+    com_ret(c, D3D_OK9);
+}
+void Dev_GetFVF(X86 *c) {
+    ComObj *dev = this_device9(c);
+    if (dev && arg(c, 1))
+        wr32(arg(c, 1), d9_pipeline(dev->id).fvf);
+    com_ret(c, D3D_OK9);
+}
+
+void Dev_SetMaterial(X86 *c) {
+    ComObj *dev = this_device9(c);
+    const uint32_t m = arg(c, 1);
+    if (dev && m && gm_valid(m, 68))
+        memcpy(d9_pipeline(dev->id).material, gm_ptr(m), 68);
+    com_ret(c, D3D_OK9);
+}
+void Dev_GetMaterial(X86 *c) {
+    ComObj *dev = this_device9(c);
+    const uint32_t m = arg(c, 1);
+    if (dev && m && gm_valid(m, 68))
+        memcpy(gm_ptr(m), d9_pipeline(dev->id).material, 68);
+    com_ret(c, D3D_OK9);
+}
+void Dev_GetTransform(X86 *c) {
+    ComObj *dev = this_device9(c);
+    const uint32_t state = arg(c, 1), m = arg(c, 2);
+    const uint32_t slot = state < 24 ? state : state >= 256 && state < 260 ? state - 256 + 24 : 32;
+    if (!dev || slot >= 32 || !m || !gm_valid(m, 64)) {
+        com_ret(c, D3DERR_INVALIDCALL);
+        return;
+    }
+    memcpy(gm_ptr(m), d9_pipeline(dev->id).transform[slot], 64);
+    com_ret(c, D3D_OK9);
+}
+void Dev_GetTextureStageState(X86 *c) {
+    ComObj *dev = this_device9(c);
+    const uint32_t stage = arg(c, 1), type = arg(c, 2), out = arg(c, 3);
+    if (!dev || stage >= 8 || type >= 33 || !out) {
+        com_ret(c, D3DERR_INVALIDCALL);
+        return;
+    }
+    wr32(out, d9_pipeline(dev->id).tss[stage][type]);
+    com_ret(c, D3D_OK9);
+}
+
+// (this, swap chain, pMode)
+void Dev_GetDisplayMode(X86 *c) {
+    ComObj *dev = this_device9(c);
+    if (dev)
+        put_display_mode(arg(c, 2), {(uint32_t)dev->width, (uint32_t)dev->height}, 22);
+    com_ret(c, dev ? D3D_OK9 : D3DERR_INVALIDCALL);
+}
+
+// ---- The hardware cursor --------------------------------------------------
+static bool g_d3d_cursor_shown = false;
+// (this, XHotSpot, YHotSpot, pCursorBitmap)
+void Dev_SetCursorProperties(X86 *c) {
+    ComObj *dev = this_device9(c), *s = arg(c, 3) ? com_this(arg(c, 3)) : nullptr;
+    if (!dev || !s || s->kind != K_D3D9SURFACE || s->rmask != 21 || s->blob.empty()) {
+        com_ret(c, D3DERR_INVALIDCALL);
+        return;
+    }
+    std::vector<uint8_t> rgba;
+    surface_to_rgba(s, rgba);
+    if (recomp_env("TRACE_POINTER")) { // each different image, with how much of it can be seen
+        static uint64_t last = 0;
+        static uint32_t calls = 0;
+        uint64_t sum = 1469598103934665603ull;
+        uint32_t opaque = 0;
+        for (size_t i = 0; i < rgba.size(); ++i) {
+            sum = (sum ^ rgba[i]) * 1099511628211ull;
+            opaque += i % 4 == 3 && rgba[i];
+        }
+        ++calls;
+        if (sum != last)
+            LOGW("d3d9: cursor image %016llx, %ux%u, hot spot %u,%u, %u visible pixels, call %u", (unsigned long long)sum,
+                 s->width, s->height, arg(c, 1), arg(c, 2), opaque, calls);
+        last = sum;
+    }
+    host_cursor_image(rgba.data(), (int)s->width, (int)s->height, (int)arg(c, 1), (int)arg(c, 2), (int)dev->width);
+    com_ret(c, D3D_OK9);
+}
+// (this, X, Y, Flags): the system moves the cursor itself.
+void Dev_SetCursorPosition(X86 *c) {
+    com_ret(c, D3D_OK9);
+}
+// (this, bShow) returns the previous state.
+void Dev_ShowCursor(X86 *c) {
+    const bool was = g_d3d_cursor_shown;
+    g_d3d_cursor_shown = arg(c, 1) != 0;
+    host_cursor_show(g_d3d_cursor_shown);
+    if (was != g_d3d_cursor_shown && recomp_env("TRACE_POINTER"))
+        LOGW("d3d9: ShowCursor(%u)", arg(c, 1));
+    set_eax(c, was);
+}
+
+// ---- Private data ---------------------------------------------------------
+struct PrivateData {
+    std::vector<uint8_t> bytes;
+    bool interface = false; // D3DSPD_IUNKNOWN: a counted interface pointer
+};
+static std::map<std::pair<uint32_t, std::array<uint32_t, 4>>, PrivateData> &private_data() {
+    static auto *m = new std::map<std::pair<uint32_t, std::array<uint32_t, 4>>, PrivateData>();
+    return *m;
+}
+static void private_data_forget(uint32_t id) {
+    auto &all = private_data();
+    for (auto it = all.lower_bound({id, {}}); it != all.end() && it->first.first == id; it = all.erase(it))
+        if (it->second.interface)
+            log_once("d3d9.private", "d3d9: an interface kept as private data outlives its resource");
+}
+static std::array<uint32_t, 4> guid_at(uint32_t p) {
+    return {rd32(p), rd32(p + 4), rd32(p + 8), rd32(p + 12)};
+}
+static void private_data_release(X86 *c, const PrivateData &d) {
+    uint32_t p = 0;
+    if (d.interface && d.bytes.size() == 4)
+        memcpy(&p, d.bytes.data(), 4);
+    if (p)
+        guest_call(c, rd32(rd32(p) + 8), p);
+}
+// (this, refguid, pData, SizeOfData, Flags)
+void Res_SetPrivateData(X86 *c) {
+    ComObj *o = com_this_arg(c);
+    const uint32_t guid = arg(c, 1), data = arg(c, 2), size = arg(c, 3), flags = arg(c, 4);
+    if (!o || !guid || !gm_valid(guid, 16) || (!(flags & 1) && size && !gm_valid(data, size))) {
+        com_ret(c, D3DERR_INVALIDCALL);
+        return;
+    }
+    PrivateData d;
+    d.interface = flags & 1;
+    if (d.interface) {
+        const uint8_t *p = (const uint8_t *)&data;
+        d.bytes.assign(p, p + 4);
+        if (data)
+            guest_call(c, rd32(rd32(data) + 4), data); // AddRef
+    } else {
+        d.bytes.assign(gm_ptr(data), gm_ptr(data) + size);
+    }
+    PrivateData &slot = private_data()[{o->id, guid_at(guid)}];
+    const PrivateData old = std::move(slot);
+    slot = std::move(d);
+    private_data_release(c, old);
+    com_ret(c, D3D_OK9);
+}
+// (this, refguid, pData, pSizeOfData)
+void Res_GetPrivateData(X86 *c) {
+    ComObj *o = com_this_arg(c);
+    const uint32_t guid = arg(c, 1), data = arg(c, 2), size = arg(c, 3);
+    if (!o || !guid || !size || !gm_valid(guid, 16) || !gm_valid(size, 4)) {
+        com_ret(c, D3DERR_INVALIDCALL);
+        return;
+    }
+    auto it = private_data().find({o->id, guid_at(guid)});
+    if (it == private_data().end()) {
+        com_ret(c, 0x88760866u); // D3DERR_NOTFOUND
+        return;
+    }
+    const PrivateData &d = it->second;
+    const uint32_t room = rd32(size), n = (uint32_t)d.bytes.size();
+    wr32(size, n);
+    if (!data) {
+        com_ret(c, D3D_OK9);
+        return;
+    }
+    if (room < n) {
+        com_ret(c, 0x887600eau); // D3DERR_MOREDATA
+        return;
+    }
+    memcpy(gm_ptr(data), d.bytes.data(), n);
+    if (d.interface && rd32(data))
+        guest_call(c, rd32(rd32(rd32(data)) + 4), rd32(data));
+    com_ret(c, D3D_OK9);
+}
+void Res_FreePrivateData(X86 *c) {
+    ComObj *o = com_this_arg(c);
+    const uint32_t guid = arg(c, 1);
+    if (o && guid && gm_valid(guid, 16)) {
+        auto it = private_data().find({o->id, guid_at(guid)});
+        if (it != private_data().end()) {
+            const PrivateData d = std::move(it->second);
+            private_data().erase(it);
+            private_data_release(c, d);
+        }
+    }
+    com_ret(c, D3D_OK9);
+}
+void Res_PreLoad(X86 *c) {
+    com_ret(c, D3D_OK9); // resources are uploaded when a draw first needs them
+}
+
+// ---- The fixed-function pipeline ------------------------------------------
+// Stands in for whichever shader a draw lacks (d3d9_ffp.h), with the constants it needs, and puts
+// the pipeline back afterwards.
+struct FfpScope {
+    D9Pipeline &pl;
+    D9ShaderBytes vs, ps;
+    uint64_t vs_key, ps_key;
+    float vconst[40][4], pconst[2][4];
+    bool vertex, pixel;
+
+    static D9ShaderBytes program(const std::string &text) {
+        static auto *known = new std::unordered_map<std::string, D9ShaderBytes>();
+        auto it = known->find(text);
+        if (it != known->end())
+            return it->second;
+        std::vector<uint32_t> tokens;
+        std::string why;
+        D9ShaderBytes b;
+        if (!text.empty() && d9asm::assemble(text, {}, tokens, why)) {
+            const uint8_t *p = (const uint8_t *)tokens.data();
+            b.bytes = std::make_shared<const std::vector<uint8_t>>(p, p + 4 * tokens.size());
+        } else {
+            LOGW("d3d9: no fixed-function program: %s\n%s", why.c_str(), text.c_str());
+        }
+        LOGW("d3d9: fixed-function program %zu:\n%s", known->size(), text.c_str());
+        return (*known)[text] = b;
+    }
+    static void multiply(const float *a, const float *b, float *out) {
+        for (int r = 0; r < 4; ++r)
+            for (int k = 0; k < 4; ++k)
+                out[4 * r + k] = a[4 * r] * b[k] + a[4 * r + 1] * b[4 + k] + a[4 * r + 2] * b[8 + k] + a[4 * r + 3] * b[12 + k];
+    }
+    FfpScope(ComObj *dev, D9Pipeline &p) : pl(p), vertex(p.vs.empty()), pixel(p.ps.empty()) {
+        if (!vertex && !pixel)
+            return;
+        vs = pl.vs;
+        ps = pl.ps;
+        vs_key = pl.vs_key;
+        ps_key = pl.ps_key;
+        d9ffp::Stage stages[8];
+        static uint32_t told = 0;
+        if (recomp_env("TRACE_FFP") && told++ < 40)
+            LOGW("ffp: write %x stencil %u sepalpha %u blendop %u cull %u target %u zfunc %u texfmt %x vs %d ps %d lit %u ambient %08x material d %g %g %g %g e %g %g %g blend %u %u/%u atest %u z %u tf %08x tex %u,%u st0 %u %u %u | %u %u %u st1 %u",
+                 pl.rs[168], pl.rs[52], pl.rs[206], pl.rs[171], pl.rs[22], dev->render_target, pl.rs[23], com_get(pl.sampler_tex[0]) ? com_get(pl.sampler_tex[0])->rmask : 0,
+                 vertex, pixel, pl.rs[137], pl.rs[139], pl.material[0], pl.material[1], pl.material[2], pl.material[3],
+                 pl.material[12], pl.material[13], pl.material[14], pl.rs[27], pl.rs[19], pl.rs[20], pl.rs[15], pl.rs[7],
+                 pl.rs[60], pl.sampler_tex[0], pl.sampler_tex[1], pl.tss[0][1], pl.tss[0][2], pl.tss[0][3], pl.tss[0][4],
+                 pl.tss[0][5], pl.tss[0][6], pl.tss[1][1]);
+        for (int s = 0; s < 8; ++s) {
+            const uint32_t *t = pl.tss[s];
+            const ComObj *tex = com_get(pl.sampler_tex[s]);
+            stages[s] = {t[1], t[2], t[3], t[4], t[5], t[6], t[11], t[24], tex != nullptr, tex && tex->caps != 0};
+        }
+        if (vertex) {
+            memcpy(vconst, pl.vconst, sizeof vconst);
+            std::vector<d9ffp::Element> elements;
+            bool transformed = false;
+            if (ComObj *d = com_get(pl.declaration); d && d->kind == K_D3D9DECL)
+                for (size_t i = 0; i + 8 <= d->blob.size() && d->blob[i] != 0xff; i += 8) {
+                    elements.push_back({d->blob[i + 6], d->blob[i + 7]});
+                    transformed |= d->blob[i + 6] == 9;
+                }
+            if (transformed) {
+                float x = 0, y = 0, w = (float)pl.viewport[2], h = (float)pl.viewport[3];
+                if (pl.viewport_set) {
+                    x = (float)pl.viewport[0];
+                    y = (float)pl.viewport[1];
+                } else if (ComObj *t = com_get(dev->render_target); t || (t = device_backbuffer(dev))) {
+                    w = (float)t->width;
+                    h = (float)t->height;
+                }
+                const float c0[4] = {2 / std::max(w, 1.0f), -2 / std::max(h, 1.0f), -1 - 2 * x / std::max(w, 1.0f),
+                                     1 + 2 * y / std::max(h, 1.0f)};
+                memcpy(pl.vconst[0], c0, sizeof c0);
+            } else {
+                float wv[16], m[16];
+                multiply(pl.transform[24], pl.transform[2], wv);
+                multiply(wv, pl.transform[3], m);
+                for (int k = 0; k < 4; ++k)
+                    for (int r = 0; r < 4; ++r)
+                        pl.vconst[k][r] = m[4 * r + k];
+            }
+            for (int s = 0; s < 8; ++s)
+                for (int k = 0; k < 4; ++k)
+                    for (int r = 0; r < 4; ++r)
+                        pl.vconst[8 + 4 * s + k][r] = pl.transform[16 + s][4 * r + k];
+            // Lighting with no light enabled leaves emissive + ambient, and the diffuse alpha.
+            const bool lit = pl.rs[137] && !transformed;
+            const float *mat = pl.material;
+            const uint32_t amb = pl.rs[139];
+            for (int k = 0; k < 3; ++k)
+                pl.vconst[5][k] = std::clamp(mat[12 + k] + mat[4 + k] * ((amb >> (16 - 8 * k)) & 255) / 255.0f, 0.0f, 1.0f);
+            pl.vconst[5][3] = mat[3];
+            pl.vs = program(d9ffp::vertex_program(elements, stages, lit));
+            pl.vs_key = 0;
+        }
+        if (pixel) {
+            memcpy(pconst, pl.pconst, sizeof pconst);
+            const uint32_t f = pl.rs[60];
+            const float c0[4] = {((f >> 16) & 255) / 255.0f, ((f >> 8) & 255) / 255.0f, (f & 255) / 255.0f, (f >> 24) / 255.0f};
+            memcpy(pl.pconst[0], c0, sizeof c0);
+            pl.ps = program(d9ffp::pixel_program(stages));
+            pl.ps_key = 0;
+        }
+    }
+    ~FfpScope() {
+        if (vertex) {
+            pl.vs = vs;
+            pl.vs_key = vs_key;
+            memcpy(pl.vconst, vconst, sizeof vconst);
+        }
+        if (pixel) {
+            pl.ps = ps;
+            pl.ps_key = ps_key;
+            memcpy(pl.pconst, pconst, sizeof pconst);
+        }
+    }
+};
+
 // One draw, handed to the GPU renderer with everything the device has bound.
 static void gpu_draw(ComObj *dev, HostD9Draw &d) {
     D9Pipeline &pl = d9_pipeline(dev->id);
+    FfpScope ffp(dev, pl);
     if (pl.vs.empty() || pl.ps.empty()) {
         reject_draw(dev, d, 1);
         log_once("d3d9.gpu.ffp",
@@ -2053,7 +2708,31 @@ static void gpu_draw(ComObj *dev, HostD9Draw &d) {
     d.pconst = &pl.pconst[0][0];
     d.pconst_count = std::min<uint32_t>(ps.max_const, 32);
     memcpy(d.vbool, pl.vbool, sizeof d.vbool);
+    d.clip_planes = pl.rs[152];
+    // Which depth table fog takes: z when the projection's last column is 0,0,0,1, w otherwise (as wined3d).
+    const float *proj = pl.transform[3];
+    d.fog_from_w = !(proj[3] == 0.0f && proj[7] == 0.0f && proj[11] == 0.0f && proj[15] == 1.0f);
+    memcpy(d.clip_plane, pl.clip_plane[0], sizeof d.clip_plane);
+    if (d.clip_planes && (ffp.vertex || (d.clip_planes & ~1u))) {
+        log_once("d3d9.clip", "d3d9: clip planes %x %s are not applied", d.clip_planes,
+                 ffp.vertex ? "of a fixed-function draw" : "beyond the first");
+        if (ffp.vertex)
+            d.clip_planes = 0;
+    }
     memcpy(d.pbool, pl.pbool, sizeof d.pbool);
+    static const bool trace_fog = recomp_env("TRACE_FOG") != nullptr;
+    if (trace_fog && (pl.rs[28] || pl.rs[152])) { // each different fog and clip-plane setting once
+        static std::set<std::array<uint32_t, 11>> seen;
+        const std::array<uint32_t, 11> key = {pl.rs[28], pl.rs[35], pl.rs[140], pl.rs[34], pl.rs[36], pl.rs[37], pl.rs[38],
+                                              pl.rs[48], pl.rs[152], d.fog_from_w, vs.writes_fog};
+        if (seen.size() < 200 && seen.insert(key).second) {
+            float v[3];
+            memcpy(v, &pl.rs[36], 12);
+            LOGW("d3d9: fog %u table %u vertex %u colour %08x start %g end %g density %g range %u, shader writes fog %u, "
+                 "from w %u; clip planes %x (%g %g %g %g)", key[0], key[1], key[2], key[3], v[0], v[1], v[2], key[7], key[10], key[9],
+                 key[8], pl.clip_plane[0][0], pl.clip_plane[0][1], pl.clip_plane[0][2], pl.clip_plane[0][3]);
+        }
+    }
     ComObj *decl = com_get(pl.declaration);
     if (!decl || decl->kind != K_D3D9DECL) {
         reject_draw(dev, d, 2);
@@ -2078,6 +2757,8 @@ static void gpu_draw(ComObj *dev, HostD9Draw &d) {
     bool volume_lod = false;
     for (int s = 0; s < 16; ++s) {
         ComObj *tex = com_get(pl.sampler_tex[s]);
+        if (!tex && pl.sampler_tex[s])
+            log_once("d3d9.released", "d3d9: a texture released while it was still set is drawn as none (stage %d)", s);
         if (!tex || (tex->kind != K_D3D9TEXTURE && tex->kind != K_D3D9SURFACE &&
                      tex->kind != K_D3D9VOLUMETEXTURE))
             continue;
@@ -2105,6 +2786,8 @@ static void gpu_draw(ComObj *dev, HostD9Draw &d) {
     for (int st = 0; st < 8; ++st)
         if (pl.tss[st][24] & 0x100) // D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_PROJECTED
             d.projected_mask |= 1u << st;
+    for (int st = 0; st < 8; ++st)
+        memcpy(d.bump[st], &pl.tss[st][7], sizeof d.bump[st]); // D3DTSS_BUMPENVMAT00..11 are 7..10
     d.label = pl.label;
     host_d9_draw(&d);
     bool color_write = !pl.rs_set[168] || (pl.rs[168] & 0xf) != 0;
@@ -2122,6 +2805,7 @@ static void raster(X86 *c, const D9DrawCall &call) {
         target = device_backbuffer(dev);
     ComObj *decl = com_get(dev->current_viewport); // SetVertexDeclaration keeps it here
     static const std::vector<uint8_t> none;
+    FfpScope ffp(dev, d9_pipeline(dev->id));
     d9_raster_draw(dev, target, (decl && decl->kind == K_D3D9DECL) ? decl->blob : none, call);
 }
 
@@ -2392,13 +3076,18 @@ void Dev_DrawIndexedPrimitiveUP(X86 *c) {
         com_ret(c, D3D_OK9);                                                                       \
     }
 
-RES_STUB(Res, SetPrivateData)
-RES_STUB(Res, GetPrivateData)
-RES_STUB(Res, FreePrivateData)
+void Res_SetPrivateData(X86 *c);
+void Res_GetPrivateData(X86 *c);
+void Res_FreePrivateData(X86 *c);
 RES_STUB(Res, SetPriority)
 RES_STUB(Res, GetPriority)
-RES_STUB(Res, PreLoad)
-RES_STUB(Res, GetType)
+void Res_PreLoad(X86 *c);
+// D3DRESOURCETYPE: surface 1, texture 3, cube 5, vertex buffer 6, index buffer 7.
+void Res_GetType(X86 *c) {
+    ComObj *o = com_this_arg(c);
+    const uint32_t kind = o ? (uint32_t)o->kind : 0;
+    set_eax(c, kind == K_D3D9SURFACE ? 1 : kind == K_D3D9TEXTURE ? (o->caps ? 5 : 3) : kind == K_D3D9VB ? 6 : kind == K_D3D9IB ? 7 : 0);
+}
 RES_STUB(Tex, SetLOD)
 RES_STUB(Tex, GetLOD)
 RES_STUB(Tex, SetAutoGenFilterType)
@@ -2481,8 +3170,11 @@ void Buf_GetDesc(X86 *c) {
         com_ret(c, D3DERR_INVALIDCALL);
         return;
     }
-    memset(gm_ptr(d), 0, 20);
-    wr32(d + 16, o->buf_bytes);
+    const ResourceInfo i = resource_info_of(o);
+    // Vertex data is D3DFMT_VERTEXDATA, 100; indices are INDEX16 101 or INDEX32 102.
+    const bool index = o->kind == K_D3D9IB;
+    const uint32_t v[5] = {index ? (o->rmask == 4 ? 102u : 101u) : 100u, index ? 7u : 6u, i.usage, i.pool, o->buf_bytes};
+    memcpy(gm_ptr(d), v, sizeof v);
     com_ret(c, D3D_OK9);
 }
 
@@ -2501,9 +3193,14 @@ void Surf_LockRect(X86 *c) {
         com_ret(c, D3DERR_WASSTILLDRAWING);
         return;
     }
+    uint32_t offset;
+    if (!lock_offset(s, arg(c, 2), &offset)) {
+        com_ret(c, D3DERR_INVALIDCALL);
+        return;
+    }
     uint32_t staged = stage_lock(s);
     wr32(out, s->pitch);
-    wr32(out + 4, staged);
+    wr32(out + 4, staged ? staged + offset : 0);
     com_ret(c, staged ? D3D_OK9 : E_OUTOFMEMORY);
 }
 void Surf_UnlockRect(X86 *c) {
@@ -2519,10 +3216,7 @@ void Surf_GetDesc(X86 *c) {
         com_ret(c, D3DERR_INVALIDCALL);
         return;
     }
-    memset(gm_ptr(d), 0, 32);
-    wr32(d + 0, s->rmask ? s->rmask : 22);
-    wr32(d + 24, s->width);
-    wr32(d + 28, s->height);
+    put_surface_desc(d, s, s->rmask, s->width, s->height);
     com_ret(c, D3D_OK9);
 }
 
@@ -2581,9 +3275,14 @@ void Tex_LockRectCube(X86 *c) {
         com_ret(c, D3DERR_INVALIDCALL);
         return;
     }
+    uint32_t offset;
+    if (!lock_offset(s, arg(c, 4), &offset)) {
+        com_ret(c, D3DERR_INVALIDCALL);
+        return;
+    }
     uint32_t staged = stage_lock(s);
     wr32(out, s->pitch);
-    wr32(out + 4, staged);
+    wr32(out + 4, staged ? staged + offset : 0);
     com_ret(c, staged ? D3D_OK9 : E_OUTOFMEMORY);
 }
 // (this, FaceType, Level)
@@ -2594,7 +3293,10 @@ void Tex_UnlockRectCube(X86 *c) {
 
 void Tex_GetLevelCount(X86 *c) {
     ComObj *tex = com_this_arg(c);
-    set_eax(c, (tex && !tex->caps && !tex->surfaces.empty()) ? (uint32_t)tex->surfaces.size() : 1);
+    if (tex && tex->caps) // a cube counts its levels, not its faces
+        set_eax(c, std::max(tex->pal_flags, 1u));
+    else
+        set_eax(c, tex && !tex->surfaces.empty() ? (uint32_t)tex->surfaces.size() : 1);
 }
 
 // (this, Level, pDesc): the same D3DSURFACE_DESC a surface describes itself
@@ -2607,10 +3309,9 @@ void Tex_GetLevelDesc(X86 *c) {
         com_ret(c, D3DERR_INVALIDCALL);
         return;
     }
-    memset(gm_ptr(d), 0, 32);
-    wr32(d + 0, tex->rmask ? tex->rmask : 22);
-    wr32(d + 24, s ? s->width : tex->width);
-    wr32(d + 28, s ? s->height : tex->height);
+    const uint32_t level = std::min(arg(c, 1), 15u);
+    put_surface_desc(d, tex, tex->rmask, s ? s->width : std::max(tex->width >> level, 1u),
+                     s ? s->height : std::max(tex->height >> level, 1u));
     com_ret(c, D3D_OK9);
 }
 
@@ -2642,9 +3343,14 @@ void Tex_LockRect(X86 *c) {
         com_ret(c, D3DERR_INVALIDCALL);
         return;
     }
+    uint32_t offset;
+    if (!lock_offset(s, arg(c, 3), &offset)) {
+        com_ret(c, D3DERR_INVALIDCALL);
+        return;
+    }
     uint32_t staged = stage_lock(s);
     wr32(out, s->pitch);
-    wr32(out + 4, staged);
+    wr32(out + 4, staged ? staged + offset : 0);
     com_ret(c, staged ? D3D_OK9 : E_OUTOFMEMORY);
 }
 void Tex_UnlockRect(X86 *c) {
@@ -2920,6 +3626,7 @@ uint32_t d3d9_cube_from_dds(uint32_t device_view, const uint8_t *p, size_t n) {
     tex->caps = 1;
     tex->pal_flags = dds.levels;
     resource_usage()[tex->id] = 0;
+    resource_info()[tex->id] = {0, 1, 0, 0}; // D3DX puts it in the managed pool
     size_t at = 0;
     for (uint32_t face = 0; face < 6; ++face) // file order: +X -X +Y -Y +Z -Z, each with its mips
         for (uint32_t l = 0; l < dds.levels; ++l) {
@@ -3318,6 +4025,118 @@ static const char *surface_format_name(uint32_t fmt, char (&out)[12]) {
     return out;
 }
 // Returns 0 (D3D_OK) or an HRESULT.
+// Average of the source texels each destination texel covers.
+static void rgba_resample(const std::vector<uint8_t> &in, uint32_t sw, uint32_t sh, std::vector<uint8_t> &out,
+                          uint32_t dw, uint32_t dh) {
+    out.assign(size_t(dw) * dh * 4, 0);
+    for (uint32_t y = 0; y < dh; ++y) {
+        const uint32_t y0 = uint32_t(uint64_t(y) * sh / dh), y1 = std::max(y0 + 1, uint32_t(uint64_t(y + 1) * sh / dh));
+        for (uint32_t x = 0; x < dw; ++x) {
+            const uint32_t x0 = uint32_t(uint64_t(x) * sw / dw), x1 = std::max(x0 + 1, uint32_t(uint64_t(x + 1) * sw / dw));
+            uint32_t sum[4] = {}, n = 0;
+            for (uint32_t v = y0; v < y1; ++v)
+                for (uint32_t u = x0; u < x1; ++u, ++n)
+                    for (int k = 0; k < 4; ++k)
+                        sum[k] += in[(size_t(v) * sw + u) * 4 + k];
+            for (int k = 0; k < 4; ++k)
+                out[(size_t(y) * dw + x) * 4 + k] = uint8_t((sum[k] + n / 2) / n);
+        }
+    }
+}
+bool d3d9_dds_info(const uint8_t *p, size_t n, uint32_t info[7]) {
+    DdsInfo d;
+    if (!dds_parse(p, n, d))
+        return false;
+    const uint32_t v[7] = {d.w, d.h, d.d, d.levels, d.fmt, d.caps2 & 0x200 ? 5u : d.caps2 & 0x200000 ? 4u : 3u, 4u};
+    memcpy(info, v, sizeof v); // D3DXIMAGE_INFO; resource type cube 5, volume 4, texture 3; file format DDS 4
+    return true;
+}
+// Fills every level of a 2D texture from a DDS: its own level where the size is there,
+// otherwise averaged down from the nearest larger one, converted when the formats differ.
+bool d3d9_fill_from_dds(uint32_t texture_view, const uint8_t *p, size_t n) {
+    ComObj *tex = texture_view ? com_this(texture_view) : nullptr;
+    DdsInfo dds;
+    if (!tex || tex->kind != K_D3D9TEXTURE || tex->caps || !dds_parse(p, n, dds))
+        return false;
+    std::vector<size_t> at(dds.levels + 1, 0);
+    for (uint32_t l = 0; l < dds.levels; ++l)
+        at[l + 1] = at[l] + dds_row_bytes(dds.fmt, std::max(dds.w >> l, 1u)) * dds_rows(dds.fmt, std::max(dds.h >> l, 1u));
+    uint32_t stored = 0;
+    while (stored < dds.levels && at[stored + 1] <= dds.size)
+        ++stored;
+    if (!stored)
+        return false;
+    std::vector<uint8_t> rgba;
+    uint32_t rw = 0, rh = 0;
+    for (uint32_t l = 0; l < tex->surfaces.size(); ++l) {
+        ComObj *s = texture_level(tex, l);
+        const uint32_t staged = s ? stage_lock(s) : 0;
+        if (!staged)
+            return false;
+        uint8_t *dst = gm_ptr(staged);
+        uint32_t from = 0; // the smallest stored level that is not smaller than this one
+        while (from + 1 < stored && std::max(dds.w >> (from + 1), 1u) >= s->width &&
+               std::max(dds.h >> (from + 1), 1u) >= s->height)
+            ++from;
+        const uint32_t fw = std::max(dds.w >> from, 1u), fh = std::max(dds.h >> from, 1u);
+        if (fw == s->width && fh == s->height && dds.fmt == s->rmask) {
+            const size_t row = dds_row_bytes(dds.fmt, fw);
+            for (uint32_t r = 0; r < dds_rows(dds.fmt, fh); ++r)
+                memcpy(dst + size_t(r) * s->pitch, dds.data + at[from] + r * row, std::min<size_t>(row, s->pitch));
+        } else if (rgba_format_known(s->rmask) && rgba_format_known(dds.fmt)) {
+            if (fw == s->width && fh == s->height) {
+                rw = 0; // a stored level: decode it afresh
+            }
+            if (!rw) {
+                ComObj file;
+                file.width = fw;
+                file.height = fh;
+                file.rmask = dds.fmt;
+                file.pitch = (uint32_t)dds_row_bytes(dds.fmt, fw);
+                file.blob.assign(dds.data + at[from], dds.data + at[from + 1]);
+                surface_to_rgba(&file, rgba);
+                rw = fw;
+                rh = fh;
+            }
+            if (rw != s->width || rh != s->height) {
+                std::vector<uint8_t> scaled;
+                rgba_resample(rgba, rw, rh, scaled, s->width, s->height);
+                rgba.swap(scaled);
+                rw = s->width;
+                rh = s->height;
+            }
+            rgba_to_surface(rgba, s, dst);
+        } else {
+            LOGW("d3dx9: DDS format %08x into %08x is not supported", dds.fmt, s->rmask);
+            stage_unlock(s);
+            return false;
+        }
+        stage_unlock(s);
+    }
+    return true;
+}
+// An RGBA picture into a whole surface; texels equal to color_key (ARGB) become transparent black.
+bool d3d9_surface_from_rgba(uint32_t surface_view, std::vector<uint8_t> rgba, uint32_t w, uint32_t h, uint32_t color_key) {
+    ComObj *s = surface_view ? com_this(surface_view) : nullptr;
+    if (!s || s->kind != K_D3D9SURFACE || !rgba_format_known(s->rmask))
+        return false;
+    if (color_key)
+        for (size_t i = 0; i < rgba.size(); i += 4)
+            if ((uint32_t(rgba[i + 3]) << 24 | rgba[i] << 16 | rgba[i + 1] << 8 | rgba[i + 2]) == color_key)
+                rgba[i] = rgba[i + 1] = rgba[i + 2] = rgba[i + 3] = 0;
+    if (w != s->width || h != s->height) {
+        std::vector<uint8_t> scaled;
+        rgba_resample(rgba, w, h, scaled, s->width, s->height);
+        rgba.swap(scaled);
+    }
+    const uint32_t staged = stage_lock(s);
+    if (!staged)
+        return false;
+    rgba_to_surface(rgba, s, gm_ptr(staged));
+    stage_unlock(s);
+    return true;
+}
+
 uint32_t d3d9_load_surface(uint32_t dst_view, uint32_t src_view, uint32_t color_key) {
     ComObj *d = dst_view ? com_this(dst_view) : nullptr, *s = src_view ? com_this(src_view) : nullptr;
     if (!d || !s || d->kind != K_D3D9SURFACE || s->kind != K_D3D9SURFACE)
@@ -3513,11 +4332,95 @@ static void Vol_NoAutoFilter(X86 *c) {
 static void Vol_NoGenerate(X86 *c) {
     com_ret(c, 0);
 }
+// Copies a block of texels between surfaces of one format; coordinates are the caller's to align to
+// DXT blocks, as Direct3D asks. The source is a system-memory surface, so its bytes are current.
+static bool copy_texels(ComObj *src, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h, ComObj *dst, uint32_t dx,
+                        uint32_t dy) {
+    if (!src || !dst || src->rmask != dst->rmask || sx > src->width || w > src->width - sx || sy > src->height ||
+        h > src->height - sy || dx > dst->width || w > dst->width - dx || dy > dst->height || h > dst->height - dy)
+        return false;
+    const uint32_t staged = stage_lock(dst);
+    if (!staged)
+        return false;
+    const uint32_t fmt = src->rmask, block = dxt_block_bytes(fmt), cell = block ? 4 : 1,
+                   bytes = block ? block : format_bytes(fmt);
+    const size_t row = dds_row_bytes(fmt, w), from = size_t(sx / cell) * bytes, to = size_t(dx / cell) * bytes;
+    for (uint32_t r = 0; r < dds_rows(fmt, h); ++r) {
+        const size_t s_at = size_t(sy / cell + r) * src->pitch + from, d_at = size_t(dy / cell + r) * dst->pitch + to;
+        if (s_at + row <= src->blob.size() && d_at + row <= dst->blob.size())
+            memcpy(gm_ptr(staged) + d_at, src->blob.data() + s_at, row);
+    }
+    stage_unlock(dst);
+    return true;
+}
+// 2D and cube textures. The destination may start further down the source's mip chain. Everything is
+// copied, not only what is marked dirty: the rest is what an earlier update put there.
+static bool update_texture(ComObj *dev, ComObj *src, ComObj *dst) {
+    if (!dev || !src || !dst || src->kind != K_D3D9TEXTURE || dst->kind != K_D3D9TEXTURE || src->caps != dst->caps ||
+        src->rmask != dst->rmask)
+        return false;
+    const bool cube = src->caps != 0;
+    const uint32_t src_levels = cube ? src->pal_flags : (uint32_t)src->surfaces.size(),
+                   dst_levels = cube ? dst->pal_flags : (uint32_t)dst->surfaces.size();
+    uint32_t skip = 0;
+    while (skip < src_levels &&
+           (std::max(src->width >> skip, 1u) != dst->width || std::max(src->height >> skip, 1u) != dst->height))
+        ++skip;
+    if (skip == src_levels || src_levels - skip < dst_levels)
+        return false;
+    for (uint32_t face = 0; face < (cube ? 6u : 1u); ++face)
+        for (uint32_t l = 0; l < dst_levels; ++l) {
+            ComObj *from = cube ? cube_face(src, face, l + skip) : texture_level(src, l + skip);
+            ComObj *to = cube ? cube_face(dst, face, l) : texture_level(dst, l);
+            if (!from || !to || !copy_texels(from, 0, 0, to->width, to->height, to, 0, 0))
+                return false;
+        }
+    return true;
+}
+// (this, pSourceSurface, pSourceRect, pDestinationSurface, pDestPoint)
+void Dev_UpdateSurface(X86 *c) {
+    ComObj *src = com_this(arg(c, 1)), *dst = com_this(arg(c, 3));
+    const uint32_t rect = arg(c, 2), point = arg(c, 4);
+    if (!src || !dst || src->kind != K_D3D9SURFACE || dst->kind != K_D3D9SURFACE) {
+        com_ret(c, D3DERR_INVALIDCALL);
+        return;
+    }
+    uint32_t x = 0, y = 0, w = src->width, h = src->height;
+    if (rect) {
+        x = rd32(rect);
+        y = rd32(rect + 4);
+        w = rd32(rect + 8) - x;
+        h = rd32(rect + 12) - y;
+    }
+    const bool ok = copy_texels(src, x, y, w, h, dst, point ? rd32(point) : 0, point ? rd32(point + 4) : 0);
+    com_ret(c, ok ? D3D_OK9 : D3DERR_INVALIDCALL);
+}
+// (this, pSurface, pRect, color)
+void Dev_ColorFill(X86 *c) {
+    ComObj *s = com_this(arg(c, 1));
+    const uint32_t rect = arg(c, 2), color = arg(c, 3);
+    if (!s || s->kind != K_D3D9SURFACE || format_bytes(s->rmask) != 4 || dxt_block_bytes(s->rmask)) {
+        com_ret(c, D3DERR_INVALIDCALL);
+        return;
+    }
+    const uint32_t x0 = rect ? rd32(rect) : 0, y0 = rect ? rd32(rect + 4) : 0,
+                   x1 = std::min(rect ? rd32(rect + 8) : s->width, s->width),
+                   y1 = std::min(rect ? rd32(rect + 12) : s->height, s->height);
+    const uint32_t staged = stage_lock(s);
+    if (!staged) {
+        com_ret(c, E_OUTOFMEMORY);
+        return;
+    }
+    for (uint32_t y = y0; y < y1; ++y)
+        for (uint32_t x = x0; x < x1; ++x)
+            wr32(staged + y * s->pitch + 4 * x, color);
+    stage_unlock(s);
+    com_ret(c, D3D_OK9);
+}
 void Dev_UpdateTexture(X86 *c) {
     ComObj *src = com_this(arg(c, 1)), *dst = com_this(arg(c, 2));
     if ((!src || src->kind != K_D3D9VOLUMETEXTURE) && (!dst || dst->kind != K_D3D9VOLUMETEXTURE)) {
-        log_once("d3d9.UpdateTexture", "d3d9: non-volume UpdateTexture is not implemented");
-        com_ret(c, D3D_OK9);
+        com_ret(c, update_texture(this_device9(c), src, dst) ? D3D_OK9 : D3DERR_INVALIDCALL);
         return;
     }
     if (!this_device9(c) || !src || !dst || src->kind != K_D3D9VOLUMETEXTURE ||
@@ -3734,6 +4637,14 @@ static const ComMethod g_decl9[] = {
     {"GetDeclaration", 3, Decl_GetDeclaration},
 };
 
+static const ComMethod g_shader9[] = {
+    {"QueryInterface", 3, com_QueryInterface},
+    {"AddRef", 1, com_AddRef},
+    {"Release", 1, com_Release},
+    {"GetDevice", 2, Res_GetDevice},
+    {"GetFunction", 3, Shader_GetFunction},
+};
+
 static const ComMethod g_query9[] = {
     {"QueryInterface", 3, com_QueryInterface},
     {"AddRef", 1, com_AddRef},
@@ -3848,13 +4759,44 @@ static bool readback_settle(ComObj *s, uint32_t flags) {
     int r = host_d9_texture_read_poll(s->id, s->blob.data(), s->pitch, s->width, s->height);
     if (r == 0 && (flags & D3DLOCK_DONOTWAIT))
         return false;
-    if (r == 0) // wait: the synchronous read of the same image
+    if (r <= 0) // wait or retry: the synchronous read of the same image
         host_d9_texture_read(it->second.id, it->second.face, it->second.level, s->blob.data(),
                              s->pitch);
     host_d9_texture_read_forget(s->id);
     readbacks_pending().erase(it);
     d9_raster_invalidate(s->id);
     return true;
+}
+// (this, iSwapChain, pDestSurface): the picture on the screen, into a 32-bit system surface of its size.
+void Dev_GetFrontBufferData(X86 *c) {
+    ComObj *dev = this_device9(c), *dst = com_this(arg(c, 2)), *src = com_get(g_presented);
+    if (!dev || arg(c, 1) || !dst || dst->kind != K_D3D9SURFACE || dst->bpp != 32 || dst->blob.empty() || !src ||
+        dst->width != src->width || dst->height != src->height) {
+        LOGW("d3d9: GetFrontBufferData refused: surface %ux%u, screen %ux%u", dst ? dst->width : 0,
+             dst ? dst->height : 0, src ? src->width : 0, src ? src->height : 0);
+        com_ret(c, D3DERR_INVALIDCALL);
+        return;
+    }
+    // The back buffer keeps the shown picture until the next frame is drawn into it.
+    LOGW("d3d9: GetFrontBufferData %ux%u%s", dst->width, dst->height,
+         g_drawn_since_present ? ", from the copy of the last frame" : "");
+    const HostD9Surface r = surface_ref(src);
+    bool ok = false;
+    if (gpu_on() && g_drawn_since_present) {
+        std::vector<uint8_t> rgb((size_t)dst->width * dst->height * 3);
+        uint32_t w = 0, h = 0;
+        ok = host_d9_read_presented(rgb.data(), (uint32_t)rgb.size(), &w, &h) && w == dst->width && h == dst->height;
+        for (uint32_t y = 0; ok && y < h; ++y)
+            for (uint32_t x = 0; x < w; ++x) {
+                const uint8_t *from = &rgb[((size_t)y * w + x) * 3];
+                uint8_t *to = &dst->blob[(size_t)y * dst->pitch + x * 4];
+                to[0] = from[2], to[1] = from[1], to[2] = from[0], to[3] = 255;
+            }
+    }
+    if (!ok)
+        ok = gpu_on() && host_d9_texture_read(r.id, r.face, r.level, dst->blob.data(), dst->pitch);
+    d9_raster_invalidate(dst->id);
+    com_ret(c, ok ? D3D_OK9 : D3DERR_INVALIDCALL);
 }
 // (this, pRenderTarget, pDestSurface)
 void Dev_GetRenderTargetData(X86 *c) {
@@ -4007,6 +4949,55 @@ void Dev_SetPixelShaderConstantF(X86 *c) {
 
 // BOOL is a 32-bit guest value, not a C++ bool. Validate the entire range
 // before reading or writing anything so an invalid call cannot partly apply.
+// (this, StartRegister, pConstantData, Vector4iCount)
+static void shader_integers(X86 *c, bool pixel, bool get) {
+    ComObj *dev = this_device9(c);
+    const uint32_t start = arg(c, 1), data = arg(c, 2), count = arg(c, 3);
+    if (!dev || start > 16 || count > 16 - start || (count && (!data || !gm_fits(data, count * 16)))) {
+        com_ret(c, D3DERR_INVALIDCALL);
+        return;
+    }
+    D9Pipeline &pl = d9_pipeline(dev->id);
+    int32_t *table = (pixel ? pl.pint : pl.vint)[0] + start * 4;
+    if (get)
+        memcpy(gm_ptr(data), table, count * 16);
+    else
+        memcpy(table, gm_ptr(data), count * 16);
+    com_ret(c, D3D_OK9);
+}
+void Dev_SetVertexShaderConstantI(X86 *c) {
+    shader_integers(c, false, false);
+}
+void Dev_GetVertexShaderConstantI(X86 *c) {
+    shader_integers(c, false, true);
+}
+void Dev_SetPixelShaderConstantI(X86 *c) {
+    shader_integers(c, true, false);
+}
+void Dev_GetPixelShaderConstantI(X86 *c) {
+    shader_integers(c, true, true);
+}
+// (this, Index, pPlane): with a vertex shader the plane is in clip space, as the shader's position is.
+void Dev_SetClipPlane(X86 *c) {
+    ComObj *dev = this_device9(c);
+    const uint32_t index = arg(c, 1), plane = arg(c, 2);
+    if (!dev || index >= 6 || !plane || !gm_valid(plane, 16)) {
+        com_ret(c, D3DERR_INVALIDCALL);
+        return;
+    }
+    memcpy(d9_pipeline(dev->id).clip_plane[index], gm_ptr(plane), 16);
+    com_ret(c, D3D_OK9);
+}
+void Dev_GetClipPlane(X86 *c) {
+    ComObj *dev = this_device9(c);
+    const uint32_t index = arg(c, 1), plane = arg(c, 2);
+    if (!dev || index >= 6 || !plane || !gm_valid(plane, 16)) {
+        com_ret(c, D3DERR_INVALIDCALL);
+        return;
+    }
+    memcpy(gm_ptr(plane), d9_pipeline(dev->id).clip_plane[index], 16);
+    com_ret(c, D3D_OK9);
+}
 static void shader_booleans(X86 *c, bool pixel, bool get) {
     ComObj *dev = this_device9(c);
     const uint32_t start = arg(c, 1), data = arg(c, 2), count = arg(c, 3);
@@ -4198,6 +5189,8 @@ void d3d9_Direct3DCreate9(X86 *c) {
 
 static const ImportShim g_d3d9_exports[] = {
     {"d3d9.dll", "Direct3DCreate9", 1, d3d9_Direct3DCreate9},
+    {"d3d9.dll", "D3DPERF_BeginEvent", 2, [](X86 *c) { set_eax(c, 0); }},
+    {"d3d9.dll", "D3DPERF_EndEvent", 0, [](X86 *c) { set_eax(c, 0); }},
 };
 
 void d3d9_reset() {
@@ -4225,6 +5218,12 @@ void d3d9_register() {
     com_define(IF_D3DINDEXBUFFER9, "d3d9.dll", "IDirect3DIndexBuffer9", g_ib9, std::size(g_ib9));
     com_define(IF_D3DVERTEXDECL9, "d3d9.dll", "IDirect3DVertexDeclaration9", g_decl9,
                std::size(g_decl9));
+    com_define(IF_D3DVERTEXSHADER9, "d3d9.dll", "IDirect3DVertexShader9", g_shader9, std::size(g_shader9));
+    com_define(IF_D3DPIXELSHADER9, "d3d9.dll", "IDirect3DPixelShader9", g_shader9, std::size(g_shader9));
+    com_bind(IF_D3DVERTEXSHADER9, K_D3D9VSHADER);
+    com_bind(IF_D3DPIXELSHADER9, K_D3D9PSHADER);
+    com_set_destructor(K_D3D9VSHADER, shader_destroy);
+    com_set_destructor(K_D3D9PSHADER, shader_destroy);
     com_define(IF_D3DQUERY9, "d3d9.dll", "IDirect3DQuery9", g_query9, std::size(g_query9));
     com_bind(IF_D3DTEXTURE9, K_D3D9TEXTURE);
     com_bind(IF_D3DCUBETEXTURE9, K_D3D9TEXTURE);

@@ -400,8 +400,24 @@ void map_key(X86 *c) {
         case 32:
             return 57;
         default:
-            return 0;
+            break;
         }
+        static const struct {
+            uint8_t vk, scan;
+        } others[] = {{0x14, 58}, {0x21, 73}, {0x22, 81}, {0x23, 79}, {0x24, 71}, {0x25, 75}, {0x26, 72}, {0x27, 77},
+                      {0x28, 80}, {0x2d, 82}, {0x2e, 83}, {0x60, 82}, {0x61, 79}, {0x62, 80}, {0x63, 81}, {0x64, 75},
+                      {0x65, 76}, {0x66, 77}, {0x67, 71}, {0x68, 72}, {0x69, 73}, {0x6a, 55}, {0x6b, 78}, {0x6d, 74},
+                      {0x6e, 83}, {0x6f, 53}, {0x90, 69}, {0x91, 70}, {0xa0, 42}, {0xa1, 54}, {0xa2, 29}, {0xa4, 56},
+                      {0xba, 39}, {0xbb, 13}, {0xbc, 51}, {0xbd, 12}, {0xbe, 52}, {0xbf, 53}, {0xc0, 41}, {0xdb, 26},
+                      {0xdc, 43}, {0xdd, 27}, {0xde, 40}};
+        if (vk >= 0x70 && vk <= 0x79)
+            return vk - 0x70 + 59; // F1-F10
+        if (vk == 0x7a || vk == 0x7b)
+            return vk - 0x7a + 87;
+        for (const auto &o : others)
+            if (o.vk == vk)
+                return o.scan;
+        return 0;
     };
     if (kind == 0 || kind == 4)
         result = scan(code);
@@ -473,19 +489,26 @@ void enum_settings_w(X86 *c) {
 void enum_settings_a(X86 *c) {
     enum_settings(c, false);
 }
-void enum_devices(X86 *c) {
-    uint32_t p = arg(c, 2);
-    if (arg(c, 1) || !p || !gm_valid(p, 840) || rd32(p) < 840) {
+// DISPLAY_DEVICE: cb, DeviceName[32], DeviceString[128], StateFlags, DeviceID[128], DeviceKey[128].
+void enum_devices_as(X86 *c, bool wide) {
+    const uint32_t p = arg(c, 2), size = wide ? 840 : 424, unit = wide ? 2 : 1;
+    if (arg(c, 1) || !p || !gm_valid(p, size) || rd32(p) < size) {
         set_eax(c, 0);
         return;
     }
-    memset(g_mem + p + 4, 0, 836);
-    gm_put_wstr(p + 4, "\\\\.\\DISPLAY1", 32);
-    gm_put_wstr(p + 68, "Runtime display", 128);
-    wr32(p + 324, 5);
+    memset(g_mem + p + 4, 0, size - 4);
+    put_text(p + 4, 32, "\\\\.\\DISPLAY1", wide);
+    put_text(p + 4 + 32 * unit, 128, "Runtime display", wide);
+    wr32(p + 4 + 160 * unit, 5); // attached to the desktop, primary
     set_eax(c, 1);
 }
-void monitor_info(X86 *c) {
+void enum_devices(X86 *c) {
+    enum_devices_as(c, true);
+}
+void enum_devices_a(X86 *c) {
+    enum_devices_as(c, false);
+}
+void monitor_info_as(X86 *c, bool wide) {
     uint32_t p = arg(c, 1);
     if (arg(c, 0) != 1 || !p || !gm_valid(p, 40) || rd32(p) < 40) {
         set_eax(c, 0);
@@ -494,9 +517,15 @@ void monitor_info(X86 *c) {
     display_rect(p + 4);
     display_rect(p + 20);
     wr32(p + 36, 1);
-    if (rd32(p) >= 104 && gm_valid(p, 104))
-        gm_put_wstr(p + 40, "\\\\.\\DISPLAY1", 32);
+    if (const uint32_t ex = wide ? 104 : 72; rd32(p) >= ex && gm_valid(p, ex))
+        put_text(p + 40, 32, "\\\\.\\DISPLAY1", wide);
     set_eax(c, 1);
+}
+void monitor_info(X86 *c) {
+    monitor_info_as(c, true);
+}
+void monitor_info_a(X86 *c) {
+    monitor_info_as(c, false);
 }
 void dialog_message(X86 *c) {
     set_eax(c, 0);
@@ -543,6 +572,8 @@ const ImportShim shims[] = {
     W("EnumDisplaySettingsA", 3, enum_settings_a),
     W("EnumDisplayDevicesW", 4, enum_devices),
     W("GetMonitorInfoW", 2, monitor_info),
+    W("EnumDisplayDevicesA", 4, enum_devices_a),
+    W("GetMonitorInfoA", 2, monitor_info_a),
     W("IsDialogMessageW", 2, dialog_message),
     W("IsDialogMessageA", 2, dialog_message),
 #undef W
