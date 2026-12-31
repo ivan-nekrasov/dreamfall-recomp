@@ -1,0 +1,46 @@
+# Load the last save, save into the empty slot and list the saves: the new one has a picture and local time.
+# SAVES=<folder with a save> PREFS=<hardwaremouse 1> run_script.sh ...
+wait 3000
+key ESCAPE down
+wait 100
+key ESCAPE up
+wait 3000
+key ESCAPE down
+wait 100
+key ESCAPE up
+wait 3000
+key ESCAPE down
+wait 100
+key ESCAPE up
+wait 3000
+key ESCAPE down
+wait 100
+key ESCAPE up
+wait 9000
+key SPACE down
+wait 100
+key SPACE up
+wait 3000
+dump menu
+click left 511 300
+wait 6000
+dump play
+key ESCAPE down
+wait 100
+key ESCAPE up
+wait 2500
+dump pause
+click left 511 312
+wait 2500
+dump saves
+click left 511 197
+wait 3500
+dump saved
+key ESCAPE down
+wait 100
+key ESCAPE up
+wait 2000
+dump after
+click left 511 312
+wait 2000
+dump again

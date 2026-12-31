@@ -1,0 +1,18 @@
+# The picture improvements of this port: settings only, read by the Metal renderer (kit/host/gpu/metal/d3d9_metal.mm).
+# "improved" off gives the picture the game itself draws, whatever the others say.
+id = "core.picture"
+name = "Picture"
+version = "1.0.0"
+api = 1
+game = "ad646a5ce390553e52025a0745ef2df27badaedb5defd34b2a0241c07bd6d063"
+
+[settings]
+improved = { type = "bool", default = 1, label = "Improved picture", group = "graphics", apply = "live", help = "Off shows the picture as the game itself draws it, without World filtering and the settings below. Handy for comparing the two." }
+proportions = { type = "bool", default = 1, label = "True proportions", group = "graphics", apply = "live", help = "The game knows screens of 4:3, 16:10 and 16:9 and squeezes or stretches its picture a little on any other. This gives the camera the real shape of the screen. Needs the aspect setting of the game on automatic." }
+leaf_edges = { type = "bool", default = 1, label = "Smooth leaves and grass", group = "graphics", apply = "live", help = "Antialiasing for the edges cut out of a texture: branches, leaves, grass, fences, hair. The game's own antialiasing smooths only the edges of the models. Needs antialiasing in the game's settings." }
+fine_colour = { type = "bool", default = 1, label = "Fine colour gradients", group = "graphics", apply = "live", help = "Computes the picture with more than 8 bits a colour: no steps in fog, night skies and soft light. HDR needs it." }
+hdr = { type = "bool", default = 1, label = "HDR", group = "graphics", apply = "live", help = "On a display that can be brighter than white, light the game computes past white is shown that bright: the sun, lamps, magic. Text and everything else keep their brightness." }
+hdr_highlights = { type = "int", default = 50, min = 0, max = 100, step = 10, label = "HDR brightness", group = "graphics", apply = "live", help = "How far past white the highlights may go. Large bright areas, such as fog and sky, are held back." }
+colours = { type = "int", default = 0, min = 0, max = 1, label = "Colours", group = "graphics", apply = "live", choices = "As the display shows them|Exact sRGB", help = "The game was made for sRGB monitors. A display with a wider range shows its colours more vivid; Exact sRGB shows them as they were meant, a little calmer." }
+movies = { type = "bool", default = 0, label = "Sharper movies", group = "graphics", apply = "live", help = "Enlarges the game's movies (most are 720 by 405) to the screen with Apple's MetalFX instead of a plain stretch. Edges get crisper, and so do the blocks of the old compression." }
+render_scale = { type = "int", default = 2, min = 0, max = 5, label = "Render scale", group = "graphics", apply = "live", choices = "0.5x|0.75x|1x|1.25x|1.5x|2x", help = "Scales the internal rendering resolution relative to the window. Lower values (0.5x, 0.75x) boost performance on entry-level Macs; higher values (1.25x-2x) average down for steadier fine detail and highlights at higher GPU and battery cost." }

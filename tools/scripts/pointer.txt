@@ -1,0 +1,39 @@
+# The pointer: shown in the main menu, hidden in play, shown in the pause menu, hidden again. Read the ShowCursor
+# lines of the log: SAVES=<folder with a save> PREFS=<hardwaremouse 1> RECOMP_TRACE_POINTER=1 run_script.sh ...
+# Main menu -> Settings -> Video, next resolution, Apply. Coordinates are for 1024x768 with the
+# hardware mouse on, which the game reads as an absolute position (PREFS=<prefs.dat> run_script.sh ...).
+wait 3000
+key ESCAPE down
+wait 100
+key ESCAPE up
+wait 3000
+key ESCAPE down
+wait 100
+key ESCAPE up
+wait 3000
+key ESCAPE down
+wait 100
+key ESCAPE up
+wait 3000
+key ESCAPE down
+wait 100
+key ESCAPE up
+wait 9000
+key SPACE down
+wait 100
+key SPACE up
+wait 3000
+dump menu
+click left 511 300
+wait 6000
+dump play
+key ESCAPE down
+wait 100
+key ESCAPE up
+wait 2500
+dump pause
+key ESCAPE down
+wait 100
+key ESCAPE up
+wait 2500
+dump play2

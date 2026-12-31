@@ -1,0 +1,30 @@
+# Skip the logos, Continue, and look at the level: tools/level_shot.py.
+wait 3000
+key ESCAPE down
+wait 100
+key ESCAPE up
+wait 3000
+key ESCAPE down
+wait 100
+key ESCAPE up
+wait 3000
+key ESCAPE down
+wait 100
+key ESCAPE up
+wait 3000
+key ESCAPE down
+wait 100
+key ESCAPE up
+wait 9000
+key SPACE down
+wait 100
+key SPACE up
+wait 3000
+click left 511 300
+wait 9000
+dump a
+wait 5000
+dump b
+move 900 300
+wait 1500
+dump c

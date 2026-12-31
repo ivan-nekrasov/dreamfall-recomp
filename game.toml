@@ -1,0 +1,203 @@
+# Dreamfall: The Longest Journey (PC, GOG 1.0 (18470)), for recomp-kit.
+# "sentinel" values are not identified yet: they point into the zero-filled padding
+# after .data (0x007b8824-0x007b8fff), so the kit's hooks compile and never fire.
+
+[game]
+id = "dreamfall"
+name = "Dreamfall: The Longest Journey"
+app_name = "DreamfallRecomp"
+bundle_id = "local.dreamfall-recomp"
+executable = "dreamfall.exe"
+sha256 = "ad646a5ce390553e52025a0745ef2df27badaedb5defd34b2a0241c07bd6d063"
+image_base = 0x00400000
+entry_point = 0x00548d0a
+guest_root = 'C:\Games\Dreamfall'
+developer_exe = "original/dreamfall.exe"
+windows_version = "5.1.2600"
+# Modules at 0x10000000..0x1031ffff, the extra heap above them (as in the Carbon port).
+guest_size = 0x7ffff000
+heap_extra_base = 0x10400000
+heap_extra_size = 0x6fbff000
+
+[translate]
+listings = "analysis/decompiled/dreamfall.exe"
+globals = "globals.toml"
+animation_counter = 0x007b8f00  # sentinel
+volatile_reads = []
+# Reached only through vtables; Ghidra and the pointer scan both passed over them (2026-12-30).
+entry_points = [0x0043eaf0, 0x0049d4f0, 0x004a0d40, 0x004cb260, 0x004f5780, 0x004f5e00, 0x0050d660, 0x00514950,
+                0x00517ed0, 0x0051cb30, 0x0058fb20, 0x0058fc20, 0x0059dfe0, 0x005ec5f0, 0x0062b9a0, 0x0063c300,
+                0x00520520, 0x00520720, 0x005e63e0, 0x005e6a60, 0x00548f09]
+
+[modules.aux.a_msvcr71]
+name = "msvcr71.dll"
+path = "analysis/rebased/msvcr71.dll"
+sha256 = "dcda06db178172aa9d1ff8557bb52b01586e6a77a5ca5fe2dc4c1f52509e6f07"
+base = 0x10000000
+size = 0x56000
+listings = "analysis/decompiled/msvcr71.dll"
+function_alignment = 4
+# From the Carbon port, checked against this DLL below: memcpy's jump table is data.
+data_ranges = [[0x10002a70, 0x10002a90]]
+entry_points = [0x100094f6, 0x10005c9f, 0x10018b7e, 0x10018c2a, 0x10018d46, 0x1001af05, 0x1001af21, 0x10029eb8,
+                0x1002a41b, 0x1002c00b, 0x1002c071, 0x1002c112, 0x1002c1ef, 0x1002c8de, 0x1002c932, 0x1003620b,
+                0x10036253, 0x1003629b, 0x100362e3, 0x100366e7, 0x1003672f, 0x10036777,
+                0x10005733, 0x1000575d, 0x10005c76, 0x100078dd, 0x10007936, 0x10007a55, 0x10007ad1, 0x1000857b,
+                0x10008693, 0x100086e8, 0x1000875c, 0x1000b93c, 0x1000cfff, 0x1000d336, 0x10010269, 0x1001159b,
+                0x1001266b, 0x100127bb, 0x10012b3d, 0x10012c01, 0x10012d41, 0x10012e60, 0x10012f9f, 0x10013198,
+                0x10013299, 0x100133fe, 0x10018eab, 0x10019274, 0x10019a35, 0x10019bc7, 0x1001efef, 0x10020be4,
+                0x10020c77, 0x100214c6, 0x10021795, 0x10021820, 0x10021a2c, 0x10021c0a, 0x10022d64, 0x10023354,
+                0x10023362, 0x100236bc, 0x100237c7, 0x10029b2b, 0x10029e43, 0x1002a391, 0x1002a876, 0x1002ab0c,
+                0x1002b1fb, 0x1002b3f6, 0x1002b45c, 0x1002b504, 0x1002b714, 0x1002c4f1, 0x1002d30f, 0x10036fcc,
+                0x10036fd8]
+
+[modules.aux.b_msvcp71]
+name = "msvcp71.dll"
+path = "analysis/rebased/msvcp71.dll"
+sha256 = "f37df0fad42867774162874aa0650f49ae9b9afdb48e47d28b76613c6fe0ad89"
+base = 0x10060000
+size = 0x7b000
+listings = "analysis/decompiled/msvcp71.dll"
+function_alignment = 4
+entry_points = [0x1008d949, 0x10063c8e, 0x10063cd9, 0x10063efd, 0x10064377, 0x10067822, 0x10069b9e, 0x10069be9,
+                0x10069e65, 0x10069efb, 0x10069f46, 0x1006c01d, 0x1006c0b3, 0x1006e557, 0x1006e5a2, 0x1006e5ed,
+                0x1006e683, 0x1006e6ce, 0x1006e719, 0x1006e763, 0x1006e7ad, 0x1006e7f7, 0x1006e841, 0x1006e88b,
+                0x1006e8d5, 0x1006e91f, 0x1006e969, 0x1006ea43, 0x1006eaa3, 0x1006eb03, 0x1006eb56, 0x1006eba9,
+                0x1007347d, 0x10073513, 0x1007a777, 0x1007a7ce, 0x1007a825, 0x1007a8d3, 0x1007a92a, 0x1007a981,
+                0x1007aa2f, 0x100879d1, 0x10087a67, 0x10087b75, 0x10087bc2, 0x10087c0f, 0x10087ca9, 0x10087cf6,
+                0x10087d43, 0x10087ddd, 0x1008931f, 0x10089435, 0x100894a1, 0x1008950d,
+                0x1008a1de, 0x1008d790]
+
+[modules.aux.c_mss32]
+name = "mss32.dll"
+path = "analysis/rebased/mss32.dll"
+sha256 = "a204def410aafb4b5de35206d2a309a9fe54722fc22c010a5ae84c0cfa68107c"
+base = 0x10100000
+size = 0x8c000
+listings = "analysis/decompiled/mss32.dll"
+function_alignment = 16
+# Reached only through tables; found by tools/find_missed.py.
+entry_points = [0x1010f770, 0x101223f0, 0x1012f740, 0x10139a5a, 0x1013e000, 0x1013e039, 0x1013e07c, 0x1013e0b4,
+                0x1013e0e7, 0x1013e152, 0x1013e1c6, 0x1013e20b, 0x1013e24f, 0x1013e2c3, 0x1013e337, 0x1013e37b,
+                0x1013e3bf, 0x1013e428, 0x1013e48b, 0x1013e4df, 0x1013e532, 0x1013e692, 0x1013e7f5, 0x1013e93f,
+                0x1013ea92, 0x1013eb1d, 0x1013ebb1, 0x1013ec16, 0x1013ec7a, 0x1013ee3f, 0x1013f099, 0x1013f1f8,
+                0x1013f3df, 0x1013f46e, 0x1013f502, 0x1013f566, 0x1013f5ca, 0x1013f790, 0x1013f9ea, 0x1013fb48,
+                0x1013fd2f, 0x1013fd7d, 0x1013fdd9, 0x1013fe18, 0x1013fe64, 0x1013feed, 0x1013ff6e, 0x1013ffc6,
+                0x10140017, 0x1014009e, 0x1014011f, 0x10140176, 0x101401c7, 0x1014022c, 0x101402a8, 0x10140303,
+                0x1014036f, 0x101404d6, 0x10140672, 0x101407c3, 0x1014093f, 0x101409e8, 0x10140a89, 0x10140b01,
+                0x10140b72, 0x10140de2, 0x10141051, 0x1014124b, 0x1014144a, 0x101414e9, 0x1014158a, 0x10141601,
+                0x10141672, 0x101418e3, 0x10141b52, 0x10141d5b, 0x10141f5a, 0x10141f97, 0x10141fdb, 0x10142002,
+                0x10142036, 0x101420a2, 0x10142112, 0x1014214b, 0x1014218b, 0x101421f3, 0x10142263, 0x1014229b,
+                0x101422db, 0x10142336, 0x1014239a, 0x101423dd, 0x10142431, 0x10142590, 0x10142704, 0x1014284d,
+                0x101429a1, 0x10142a2d, 0x10142aad, 0x10142b06, 0x10142b66, 0x10142d2d, 0x10142f85, 0x101430f6,
+                0x101432eb, 0x1014337e, 0x1014340e, 0x10143466, 0x101434c6, 0x1014369e, 0x101438f6, 0x10143a66]
+
+[modules.aux.d_mssmp3]
+name = "mssmp3.asi"
+path = "analysis/rebased/mssmp3.asi"
+sha256 = "8bb48e140e8fed44c9ac9bf3f7554886534420355d3271a9f94cc0c6a6151323"
+base = 0x101a0000
+size = 0x2e000
+listings = "analysis/decompiled/mssmp3.asi"
+function_alignment = 16
+# Reached only through tables; found by tools/find_missed.py.
+entry_points = [0x101af210, 0x101b0f9d]
+
+[modules.aux.e_mssvoice]
+name = "mssvoice.asi"
+path = "analysis/rebased/mssvoice.asi"
+sha256 = "f50962b59604d503c9d42aa8fe17799f59f4af8651fbc62b4c4ddc82ee44ca80"
+base = 0x101e0000
+size = 0x3a000
+listings = "analysis/decompiled/mssvoice.asi"
+function_alignment = 16
+# Reached only through tables; found by tools/find_missed.py.
+entry_points = [0x101ff345, 0x10200104, 0x1020013d, 0x10200167]
+
+[modules.aux.f_mssdsp]
+name = "mssdsp.flt"
+path = "analysis/rebased/mssdsp.flt"
+sha256 = "ef87956e26d35ba8eebe0531ea00b931500ed6421f40232c1de8a894616afd54"
+base = 0x10240000
+size = 0x1e000
+listings = "analysis/decompiled/mssdsp.flt"
+function_alignment = 16
+# Reached only through tables; found by tools/find_missed.py.
+entry_points = [0x1024e117]
+
+# msseax.flt (Creative EAX hardware) is left out: no such device here, and Miles skips a provider that does not load.
+
+[modules.aux.h_mssds3d]
+name = "mssds3d.flt"
+path = "analysis/rebased/mssds3d.flt"
+sha256 = "8df89108532cd319fe072a5d2f8ebf84847d3fcc04cd3ffb459597b1b477d803"
+base = 0x102c0000
+size = 0xd000
+listings = "analysis/decompiled/mssds3d.flt"
+function_alignment = 16
+# Reached only through tables; found by tools/find_missed.py.
+entry_points = [0x102c21e0, 0x102c69e8]
+
+[modules.aux.i_mssdolby]
+name = "mssdolby.flt"
+path = "analysis/rebased/mssdolby.flt"
+sha256 = "f6014d0c2a6bf6e2a7fc3eb29f29c974ed4840e2f766a9f9e249e54a7082af90"
+base = 0x102e0000
+size = 0xa000
+listings = "analysis/decompiled/mssdolby.flt"
+function_alignment = 16
+
+[modules.aux.j_msssrs]
+name = "msssrs.flt"
+path = "analysis/rebased/msssrs.flt"
+sha256 = "367e773354d48954bd1fb3f1bea432cbc38f5898721bd76895f6c6ce1751eb39"
+base = 0x10300000
+size = 0xd000
+listings = "analysis/decompiled/msssrs.flt"
+function_alignment = 16
+# Reached only through tables; found by tools/find_missed.py.
+entry_points = [0x10305e10, 0x1030692a]
+
+[hooks]  # all sentinels
+frame_clock_begin = 0x007b8f10
+frame_clock_wait = 0x007b8f14
+frame_clock_wait_clamp = 0x007b8f18
+frame_clock_clamp_deadline = 0x007b8f1c
+frame_clock_wait_deadline = 0x007b8f20
+cursor_surface_ptrs = [0x007b8f30, 0x007b8f34]
+mouse_vtable = 0x007b8f38
+mouse_device_ptr = 0x007b8f3c
+mouse_device_right = 0x007b8f40
+camera = 0x007b8f44
+# The camera's width/height for "automatic": 00434150 returns 16:10 or 16:9, whichever is nearer. 0041cee0 compares
+# with the first to tell a wide screen. Present writes the picture's own ratio here (core.picture/proportions).
+wide_ratios = [0x0071dfcc, 0x0071dfc8]
+
+[controls]
+default_layout = "hidden"
+pad = "native"
+
+# The game picks its button layout by the device's name (00402700). This name and order are what
+# Windows reports for an Xbox 360 pad: A, B, X, Y, LB, RB, Back, Start, the two sticks.
+[controls.native]
+xinput = false
+name = "Controller (XBOX 360 For Windows)"
+axes = ["x", "y", "rx", "ry", "z", "rz"]
+buttons = ["cross", "circle", "square", "triangle", "l1", "r1", "select", "start", "l3", "r3", "l2", "r2", "ps"]
+
+[settings]
+under_notch = true  # full screen covers the whole panel of a notched MacBook
+page = "tabs"  # F10
+rows = ["window", "frame_limit", "performance_overlay", "filtering", "controls"]
+filtering_default = 4  # 16x anisotropic on world textures
+filtering_key = "world_filtering"
+core_mod = "core.picture"
+
+[mods]
+builtin = "none"  # the kit's integrations are Populous's
+
+[setup]
+required_dirs = ["bin"]
+
+[bundle]
+exclude = ["*.dll", "*.asi", "*.flt", "*.command", "*.cmd", "Languages", "saves"]

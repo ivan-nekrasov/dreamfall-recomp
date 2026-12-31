@@ -1,0 +1,40 @@
+# Change the resolution, Apply, leave the settings through Exit and answer Yes: prefs.dat must hold the
+# new size, 1280x800. The game writes the file only on that answer. Coordinates are for 1024x768 with the
+# hardware mouse on, which the game reads as an absolute position (PREFS=<prefs.dat> run_script.sh ...).
+wait 3000
+key ESCAPE down
+wait 100
+key ESCAPE up
+wait 3000
+key ESCAPE down
+wait 100
+key ESCAPE up
+wait 3000
+key ESCAPE down
+wait 100
+key ESCAPE up
+wait 3000
+key ESCAPE down
+wait 100
+key ESCAPE up
+wait 9000
+key SPACE down
+wait 100
+key SPACE up
+wait 3000
+dump menu
+click left 512 420
+wait 2500
+click left 343 119
+wait 1500
+click left 204 215
+wait 800
+click left 219 477
+wait 5000
+dump applied
+click left 1034 98
+wait 2000
+dump ask
+click left 597 418
+wait 3000
+dump saved

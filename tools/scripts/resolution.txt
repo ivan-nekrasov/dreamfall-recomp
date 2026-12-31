@@ -1,0 +1,38 @@
+# Main menu -> Settings -> Video, next resolution, Apply. Coordinates are for 1024x768 with the
+# hardware mouse on, which the game reads as an absolute position (PREFS=<prefs.dat> run_script.sh ...).
+wait 3000
+key ESCAPE down
+wait 100
+key ESCAPE up
+wait 3000
+key ESCAPE down
+wait 100
+key ESCAPE up
+wait 3000
+key ESCAPE down
+wait 100
+key ESCAPE up
+wait 3000
+key ESCAPE down
+wait 100
+key ESCAPE up
+wait 9000
+key SPACE down
+wait 100
+key SPACE up
+wait 3000
+dump menu
+click left 512 420
+wait 2500
+dump settings
+click left 343 119
+wait 1500
+dump video
+click left 204 215
+wait 800
+dump picked
+click left 219 477
+wait 5000
+dump applied
+wait 2000
+dump after
