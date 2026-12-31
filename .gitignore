@@ -1,0 +1,22 @@
+# Never in git: the game, anything derived from its code, personal data
+/original/
+/analysis/
+/build/
+/dist/
+/.venv/
+/logs/
+/saves/
+*.exe
+*.dll
+*.asi
+*.flt
+*.pak
+*.bik
+*.iso
+*.bin
+*.dat
+*.gpr
+*.rep/
+*.ips
+.DS_Store
+__pycache__/
