@@ -1,11 +1,20 @@
 # Never in git: the game, anything derived from its code, personal data
-/original/
+/original
 /analysis/
 /build/
 /dist/
 /.venv/
+/.local/
+/.idea/
+/.pytest_cache/
 /logs/
 /saves/
+.env
+.env.*
+*.app/
+*.bundle
+*.sav
+*.log
 *.exe
 *.dll
 *.asi
