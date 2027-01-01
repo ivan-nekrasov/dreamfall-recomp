@@ -23,7 +23,8 @@ build_py = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(build_py)
 
 PORTABLE_TESTS = [
-    "tests/test_setup.py", "tests/test_build_py.py", "tests/test_game_config.py", "tests/test_game_literals.py",
+    "tests/test_setup.py", "tests/test_build_py.py", "tests/test_build_id.py", "tests/test_builder.py",
+    "tests/test_game_config.py", "tests/test_game_literals.py",
     "tests/test_gen_stub_translation.py", "tests/test_stage_game_files.py",
     "tests/test_extract_icon.py", "tests/test_web_launcher.py",
     "tools/tests/test_package_desktop.py", "tools/tests/test_build.py",

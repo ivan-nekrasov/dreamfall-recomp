@@ -6,6 +6,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import pytest
+
+pytest.importorskip("PIL", reason="needs Pillow (requirements-dev.txt)")
+
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("extract_icon", ROOT / "tools/extract_icon.py")
 extract_icon = importlib.util.module_from_spec(spec)

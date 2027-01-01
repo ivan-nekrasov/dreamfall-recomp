@@ -10,8 +10,8 @@ the linked executable, runs Ghidra's default analyzers, and exports the same
 listing layout the kit's translator reads (functions.tsv, functions/*.asm)
 into ignored analysis/decompiled/dreamfall.exe with the kit's ExportProgram.java.
 It then does the same for each [modules.aux.*] DLL (the rebased msvcr71.dll
-and msvcp71.dll from tools/rebase_pe.py). Run tools/setup.py --install ...
---link-only and tools/rebase_pe.py first. dreamfall.exe's 5.8 MB .text section
+and msvcp71.dll from kit/builder/rebase.py). Run tools/setup.py --install ...
+--link-only and kit/builder/rebase.py first. dreamfall.exe's 5.8 MB .text section
 takes a long time."""
 
 import argparse
@@ -65,10 +65,10 @@ def main():
     images = [(exe, cfg["listings_path"], cfg["game"]["sha256"])]
     for module in cfg.get("aux_modules", []):
         if not module["path"].is_file():
-            sys.exit("%s is missing: run tools/rebase_pe.py first" % module["path"])
+            sys.exit("%s is missing: run kit/builder/rebase.py first" % module["path"])
         digest = hashlib.sha256(module["path"].read_bytes()).hexdigest()
         if digest != module["sha256"]:
-            sys.exit("%s: SHA-256 %s; game.toml expects %s (rerun tools/rebase_pe.py)"
+            sys.exit("%s: SHA-256 %s; game.toml expects %s (rerun kit/builder/rebase.py)"
                      % (module["path"], digest, module["sha256"]))
         images.append((module["path"], module["listings_path"], module["sha256"]))
     only = set(args.only or [])

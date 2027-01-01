@@ -106,6 +106,7 @@ def render_header(cfg):
     launcher = cfg["launcher"]
     lines.append("#define RECOMP_LAUNCHER_TITLE %s" % c_string(launcher["title"]))
     lines.append("#define RECOMP_LAUNCHER_STORE_URL %s" % c_string(launcher["store"]))
+    lines.append("#define RECOMP_LAUNCHER_SIZE_GB %d" % launcher["size_gb"])
     lines.append("#define RECOMP_LAUNCHER_EDITION %s" % c_string(launcher["edition"]))
     lines.append("#define RECOMP_LAUNCHER_INSTALL_NAMES %s" % c_string_list(launcher["install_names"]))
     lines.append("#define RECOMP_LAUNCHER_GOG_IDS %s" % c_string_list(launcher["gog_ids"]))

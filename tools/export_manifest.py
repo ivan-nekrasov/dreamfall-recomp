@@ -10,7 +10,7 @@ function, and writes them to manifest/<module>.tsv.
 The manifest contains ONLY hex virtual address intervals and the expected
 executable SHA-256 — no game bytes, no opcodes, no mnemonics, no strings, and
 no decompiled code. End users feed manifest/*.tsv and their own legal copy of
-the game into tools/disasm_manifest.py to build without installing Ghidra.
+the game into kit/builder/listings.py to build without installing Ghidra.
 """
 
 import hashlib
