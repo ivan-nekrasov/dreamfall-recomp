@@ -1136,16 +1136,19 @@ static void test_game_path() {
     os_setenv("RECOMP_PROFILE_DIR", dir);
     os_unsetenv("RECOMP_EXE");
     host_layout_set_exe_path_for_test((std::string(dir) + "/nowhere/exe").c_str()); // no checkout
-    // The build's own developer copy (an absolute path from game.toml) is
-    // used from wherever the app runs, so a game repository's build finds its
-    // game without a checkout marker above the executable.
+    // Outside a checkout nothing of the machine that built this is looked at:
+    // an installed app plays its own copy, when it has one.
     OsStat dev_st;
     const bool have_dev = os_stat(RECOMP_DEVELOPER_EXE, &dev_st) == 0;
-    const GamePathSource idle = have_dev ? GamePathSource::Checkout : GamePathSource::None;
-    GamePath first = game_path_resolve(nullptr);
-    CHECK(first.source == idle);
-    if (have_dev)
-        CHECK(first.exe == RECOMP_DEVELOPER_EXE);
+    const GamePathSource idle = GamePathSource::None;
+    os_setenv("RECOMP_DATA_DIR", dir);
+    CHECK(game_path_resolve(nullptr).source == idle);
+    const std::string own = std::string(dir) + "/game/" RECOMP_EXECUTABLE;
+    os_mkdir((std::string(dir) + "/game").c_str());
+    fclose(fopen(own.c_str(), "wb"));
+    CHECK(game_path_resolve(nullptr).source == GamePathSource::Installed);
+    CHECK(game_path_resolve(nullptr).exe == own);
+    os_unlink(own.c_str());
     // A flag wins without any check.
     CHECK(game_path_resolve("/x/D3DPopTB.exe").source == GamePathSource::Flag);
     // A saved path to a wrong file is ignored.
@@ -1165,6 +1168,7 @@ static void test_game_path() {
         GamePath g = game_path_resolve(nullptr);
         CHECK(g.exe == RECOMP_DEVELOPER_EXE);
     }
+    os_unsetenv("RECOMP_DATA_DIR");
     os_unsetenv("RECOMP_PROFILE_DIR");
     host_layout_set_exe_path_for_test(nullptr);
 }

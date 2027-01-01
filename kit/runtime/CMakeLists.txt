@@ -4,7 +4,7 @@ set(POP_RUNTIME_SOURCES
   memory.cpp loader.cpp imports.cpp cpu.cpp thunks.cpp seh.cpp profile.cpp kernel32.cpp kernel32_wide.cpp win32_extra.cpp
   resources.cpp oleaut32.cpp mods_seam.cpp user32.cpp user32_wide.cpp user32_vcl.cpp user32_static.cpp
   misc.cpp misc_dlls.cpp comctl32.cpp gdi32.cpp gdi32_draw.cpp gdi32_text.cpp gdi32_truetype.cpp msimg32.cpp
-  media_foundation.cpp layout.cpp interp.cpp discovery.cpp)
+  media_foundation.cpp layout.cpp no_image.cpp interp.cpp discovery.cpp)
 
 # The faces the runtime's GDI draws Windows' own UI fonts with
 # (third_party/fonts/opensans/README.md), embedded as byte arrays.
@@ -91,6 +91,27 @@ set_tests_properties(gdi_model_tests PROPERTIES LABELS nogame)
 add_test(NAME gdi_draw_tests COMMAND gdi_tests draw WORKING_DIRECTORY ${POP_ROOT})
 set_tests_properties(gdi_draw_tests PROPERTIES LABELS nogame)
 
+endif()
+
+if(POP_GAME_LIBRARY)
+  # The app's side of [game] library, against two one-function libraries.
+  foreach(kind right wrong)
+    add_library(game_library_${kind} MODULE tests/fixtures/game_library.c game_image.c)
+    target_include_directories(game_library_${kind} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_options(game_library_${kind} PRIVATE -fvisibility=hidden)
+  endforeach()
+  target_compile_definitions(game_library_right PRIVATE RECOMP_GAME_BUILD_ID="${POP_GAME_BUILD_ID}")
+  target_compile_definitions(game_library_wrong PRIVATE RECOMP_GAME_BUILD_ID="wrong")
+  add_executable(game_module_tests tests/game_module_tests.cpp game_module.cpp no_image.cpp layout.cpp)
+  target_include_directories(game_module_tests PRIVATE ${POP_ROOT} ${CMAKE_CURRENT_SOURCE_DIR})
+  target_compile_definitions(game_module_tests PRIVATE RECOMP_GAME_BUILD_ID="${POP_GAME_BUILD_ID}")
+  target_link_libraries(game_module_tests PRIVATE recomp_platform)
+  target_compile_options(game_module_tests PRIVATE ${POP_WARN_STRICT})
+  add_dependencies(game_module_tests game_library_right game_library_wrong)
+  pop_test_binary(game_module_tests)
+  add_test(NAME game_module_tests COMMAND game_module_tests
+    $<TARGET_FILE:game_library_right> $<TARGET_FILE:game_library_wrong>)
+  set_tests_properties(game_module_tests PROPERTIES LABELS nogame)
 endif()
 
 if(POP_REAL_GEN AND NOT IOS AND NOT ANDROID)

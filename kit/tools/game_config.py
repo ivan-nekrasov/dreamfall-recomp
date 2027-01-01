@@ -156,6 +156,13 @@ def load(game_dir):
         raise ValueError("%s: missing [game] keys: %s" % (source, ", ".join(missing)))
     game["heap_base"] = validate_heap_base(int(game.get("heap_base", HEAP_BASE_DEFAULT)))
     windows_version(game.setdefault("windows_version", "4.10"))
+    # What the app is called in the Finder and in its own window.
+    game.setdefault("short_name", game["app_name"])
+    # A file name puts the translated game in a library of its own, which the
+    # macOS app loads (runtime/game_module.h); without it hosts link the code in.
+    library = game.setdefault("library", "")
+    if not isinstance(library, str) or not re.fullmatch(r"([A-Za-z0-9_]+\.dylib)?", library):
+        raise ValueError("%s: [game] library must be a plain .dylib file name, not %r" % (source, library))
     translate = cfg.setdefault("translate", {})
     resumable = translate.setdefault("resumable_stacks", False)
     if not isinstance(resumable, bool):
@@ -168,6 +175,8 @@ def load(game_dir):
         raise ValueError("%s: [media] cd_tracks must be a list of strings" % source)
     cfg.setdefault("hooks", {})
     cfg.setdefault("bundle", {}).setdefault("exclude", [])
+    # The General MIDI bank, 30 MB: false for a game that plays no MIDI.
+    cfg["bundle"].setdefault("general_midi", True)
     touch = cfg.setdefault("touch", {})
     touch.setdefault("keypad", "auto")
     if touch["keypad"] not in ("auto", "hidden"):
@@ -215,11 +224,12 @@ def load(game_dir):
     launcher = cfg.setdefault("launcher", {})
     launcher.setdefault("title", game["name"])
     launcher.setdefault("store", "")
+    launcher.setdefault("edition", game["name"])  # the release game.toml was made for, as a player would know it
     for key in ("install_names", "gog_ids", "steam_ids"):
         value = launcher.setdefault(key, [])
         if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
             raise ValueError("%s: [launcher] %s must be a list of strings" % (source, key))
-    for key in ("title", "store"):
+    for key in ("title", "store", "edition"):
         if not isinstance(launcher[key], str):
             raise ValueError("%s: [launcher] %s must be a string" % (source, key))
     min_free = launcher.setdefault("min_free_mb", 0)

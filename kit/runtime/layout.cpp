@@ -9,6 +9,7 @@
 namespace {
 
 std::string g_test_exe;
+std::string g_translation_dir;
 HostLayout g_layout;
 bool g_computed = false;
 std::string g_profile_env;   // the RECOMP_PROFILE_DIR g_layout was computed with
@@ -45,7 +46,10 @@ HostLayout compute() {
     // executable's own shape (build/recomp/pop_smoke or build/PopRecomp.app).
     // The checkout is the game's directory (its game.toml; outputs under its
     // build/) or, for the kit's own stub builds, the kit itself.
-    std::string up = dir;
+    // An app that carries its own builder (tools/package_mac.py) is a player's, wherever it lies.
+    const bool packaged =
+        ends_with(dir, "/Contents/MacOS") && exists(parent(dir) + "/Resources/builder");
+    std::string up = packaged ? "" : dir;
     for (int depth = 0; depth < 12 && !up.empty(); ++depth) {
         if (exists(up + "/game.toml") || exists(up + "/tools/recomp/baseline/classic-modes.json")) {
             l.checkout_root = up;
@@ -73,18 +77,23 @@ HostLayout compute() {
         l.resources_dir = dir; // a flat bundle (iOS): resources beside the executable
     else if (l.developer)
         l.resources_dir = l.checkout_root;
+    {
+        const char *data = recomp_env("DATA_DIR");
+        char buf[4096];
+        if (data && *data)
+            l.data_dir = data;
+        else if (l.developer)
+            l.data_dir = l.checkout_root + "/build/data";
+        else if (os_user_data_dir(RECOMP_APP_NAME, buf, sizeof buf) == 0)
+            l.data_dir = buf;
+        else
+            l.data_dir = "profile"; // no home at all: beside the cwd
+    }
     const char *env = recomp_env("PROFILE_DIR");
     if (env && *env)
         l.profile_dir = env;
-    else if (l.developer)
-        l.profile_dir = l.build_dir + "/profile";
-    else {
-        char buf[4096];
-        if (os_user_data_dir(RECOMP_APP_NAME, buf, sizeof buf) == 0)
-            l.profile_dir = buf;
-        else
-            l.profile_dir = "profile"; // no home at all: beside the cwd
-    }
+    else
+        l.profile_dir = l.developer ? l.build_dir + "/profile" : l.data_dir;
     return l;
 }
 
@@ -112,6 +121,8 @@ std::string host_resource(const char *rel) {
     const HostLayout &l = host_layout();
     if (l.resources_dir.empty())
         return "";
+    if (!g_translation_dir.empty() && strcmp(rel, "symbols.json") == 0)
+        return g_translation_dir + "/symbols.json";
     // The regenerated translation's index, beside the shared gen/.
     if (l.developer && strcmp(rel, "symbols.json") == 0)
         return l.checkout_root + "/build/recomp/symbols.json";
@@ -128,17 +139,29 @@ std::string host_resource(const char *rel) {
             // The kit's bundled bank, wherever the kit is relative to the game.
             const char *const bank = "/third_party/soundfonts/generaluser-gs/GeneralUser-GS.sf2";
             const std::string own = l.checkout_root + bank;
-            return exists(own) ? own : std::string(RECOMP_KIT_DIR) + bank;
+            return exists(own) ? own : host_developer_path(RECOMP_KIT_DIR_REL) + bank;
         }
         if (strcmp(rel, "classic-modes.json") == 0) {
             // The kit's committed probe list, wherever the kit is relative to the game.
             const std::string own = l.checkout_root + "/tools/recomp/baseline/classic-modes.json";
-            return exists(own)
-                       ? own
-                       : std::string(RECOMP_KIT_DIR) + "/tools/recomp/baseline/classic-modes.json";
+            return exists(own) ? own
+                               : host_developer_path(RECOMP_KIT_DIR_REL) +
+                                     "/tools/recomp/baseline/classic-modes.json";
         }
     }
     return l.resources_dir + "/" + rel;
+}
+
+std::string host_developer_path(const char *relative) {
+    const HostLayout &l = host_layout();
+    return l.developer ? l.checkout_root + "/" + relative : "";
+}
+
+void host_set_translation_dir(const char *dir) {
+    g_translation_dir = dir;
+}
+const std::string &host_translation_dir() {
+    return g_translation_dir;
 }
 
 std::string host_state_file(const char *name) {

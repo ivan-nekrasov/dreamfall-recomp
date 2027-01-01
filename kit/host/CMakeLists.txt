@@ -220,8 +220,11 @@ if(APPLE AND NOT IOS)
   list(APPEND POP_PLATFORM_UI ${HOST}/sdl/perf_glass_mac.mm)
   # The window screen's refresh rate for the presenter's pacing (120 Hz panels; from NFSMW 3.0.3).
   list(APPEND POP_PLATFORM_UI ${HOST}/sdl/os_display_macos.mm)
-  # Update now (F10 > Mods > Updates): GitHub's latest release, its Setup disk image, Setup --update.
-  list(APPEND POP_PLATFORM_UI ${HOST}/sdl/update_mac.mm)
+  if(NOT POP_GAME_LIBRARY)
+    # Update now (F10 > Mods > Updates) for apps that a separate Setup app builds. One that builds its
+    # game by itself is updated by replacing it.
+    list(APPEND POP_PLATFORM_UI ${HOST}/sdl/update_mac.mm)
+  endif()
   set_source_files_properties(${HOST}/sdl/menu_glass_mac.mm ${HOST}/sdl/perf_glass_mac.mm ${HOST}/sdl/update_mac.mm
                               PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
   list(APPEND FW_METAL "-framework AppKit")
@@ -256,8 +259,18 @@ if(TARGET recomp_gen)
   endif()
 
   endif()
+endif()
 
-  pop_host(recomp_app GEN UI_LAYER OPT 2
+if(TARGET recomp_gen OR POP_GAME_LIBRARY)
+  # With a game library the app carries no game code: it loads it.
+  set(app_game GEN)
+  set(app_module "")
+  if(POP_GAME_LIBRARY)
+    set(app_game "")
+    set(app_module ${POP_ROOT}/runtime/game_module.cpp ${HOST}/setup/setup_mac.mm)
+    set_source_files_properties(${HOST}/setup/setup_mac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+  endif()
+  pop_host(recomp_app ${app_game} UI_LAYER OPT 2
     SOURCES ${HOST}/sdl/main.cpp ${HOST}/sdl/keymap.cpp ${POP_PLATFORM_UI} ${POP_LAUNCHER_SOURCES}
             ${HOST}/controls/controls_host.cpp ${HOST}/controls/gamepad_sdl.cpp
             ${HOST}/controls/vpad_host_api.cpp
@@ -265,9 +278,22 @@ if(TARGET recomp_gen)
             ${HOST}/page_overlay.cpp
             ${POP_PRESENT_SOURCES}
             ${HOST}/input.cpp ${HOST}/input_gate.cpp ${HOST}/input_touch.cpp ${POP_AUDIO_SOURCES}
+            ${app_module}
     LIBS ${POP_CORE_LIBS}
     FRAMEWORKS ${FW_METAL})
   pop_link_sdl(recomp_app)
+  # What only this game's app does (its repository's app/): see setup/game_icon.h.
+  file(GLOB app_extras CONFIGURE_DEPENDS ${RECOMP_GAME_DIR}/app/*.mm)
+  if(POP_GAME_LIBRARY AND app_extras)
+    target_sources(recomp_app PRIVATE ${app_extras})
+    target_include_directories(recomp_app PRIVATE ${HOST}/setup)
+    set_source_files_properties(${app_extras} PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    target_link_libraries(recomp_app PRIVATE "-framework CoreImage" "-framework ImageIO")
+  endif()
+  if(POP_GAME_LIBRARY)
+    target_compile_definitions(recomp_app PRIVATE RECOMP_GAME_BUILD_ID="${POP_GAME_BUILD_ID}")
+    target_link_options(recomp_app PRIVATE -Wl,-export_dynamic) # the library calls the runtime
+  endif()
   set_target_properties(recomp_app PROPERTIES OUTPUT_NAME ${RECOMP_APP_NAME})
   if(ANDROID)
     # SDLActivity loads libmain.so from the APK's native library directory.

@@ -15,7 +15,7 @@ struct SectionInfo {
 };
 
 // Default image and its expected content hash.
-extern const char *const LOADER_DEFAULT_EXE; // RECOMP_DEVELOPER_EXE from game.toml
+std::string loader_default_exe(); // the developer checkout's copy, from game.toml; "" elsewhere
 extern const char *const LOADER_EXPECTED_SHA256;
 // The SHA-256 of the image loader_load actually mapped, as lowercase hex, or
 // "" before a load. Equal to LOADER_EXPECTED_SHA256 on a successful load; kept
@@ -25,7 +25,7 @@ const char *loader_exe_sha256();
 std::string loader_hash_file(const char *path);
 static const uint32_t LOADER_EXPECTED_ENTRY = RECOMP_ENTRY_POINT;
 
-// Maps the PE at `exe_path` (nullptr => LOADER_DEFAULT_EXE) into a freshly
+// Maps the PE at `exe_path` (nullptr => loader_default_exe()) into a freshly
 // initialised guest arena: sections at their virtual addresses, tail of each
 // section zero filled (.bss), PE headers at the image base, IAT patched with
 // import trampolines, TEB/TLS/stack prepared. Refuses any image whose SHA-256
