@@ -80,7 +80,7 @@ def compile_flags(cc, name, scratch, env, system=None):
     if system == "Darwin":
         # Keep LC_UUID (dyld requires it) but derive it from content, omit
         # debug maps, and never use the random staging path as the id.
-        flags += ["-dynamiclib", "-Wl,-undefined,dynamic_lookup", "-Wl,-S",
+        flags += ["-mmacosx-version-min=13.0", "-dynamiclib", "-Wl,-undefined,dynamic_lookup", "-Wl,-S",
                   "-Wl,-install_name,@rpath/" + name]
         if linker_accepts(cc, "-Wl,-reproducible", scratch, env):
             flags.append("-Wl,-reproducible")

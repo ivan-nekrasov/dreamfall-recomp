@@ -325,7 +325,8 @@ MenuLine line_for(const Item &it) {
             if (row == DISPLAY_WINDOW)
                 l.help = "Window, borderless full screen or full screen.";
             else if (row == DISPLAY_FPS)
-                l.help = "The most frames shown in a second. \"Original\" leaves it to the game and the display.";
+                l.help = "The most frames drawn in a second. Without a limit the game follows your display when vertical "
+                         "sync is on in its own options, and draws as many as it can when it is off.";
             else if (row == DISPLAY_OVERLAY)
                 l.help = "Frame counters or a frame-time graph in a corner (F11 cycles it too).";
         }

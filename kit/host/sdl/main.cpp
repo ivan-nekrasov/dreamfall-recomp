@@ -27,7 +27,10 @@
 #include "../boot.h"
 #include "../../runtime/display_seam.h"
 #include "../d3d_render.h"
+#include "../../runtime/game_module.h"
 #include "../game_path.h"
+#include "../setup/game_icon.h"
+#include "../setup/setup.h"
 #include "../menu_glass.h"
 #include "../perf_glass.h"
 #include "../launcher/launcher_sdl.h"
@@ -54,7 +57,9 @@
 #include "../../runtime/win32.h"
 
 #include <SDL3/SDL.h>
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/file.h>
 #include <unistd.h>
 #include <SDL3/SDL_main.h> // on iOS this supplies the UIKit entry point and renames main
 #ifdef __EMSCRIPTEN__
@@ -2262,6 +2267,8 @@ int main(int argc, char **argv) {
             exe_flag = argv[i] + 6;
         else if (strcmp(argv[i], "--launcher") == 0)
             continue; // launcher::requested reads it
+        else if (strncmp(argv[i], "-Apple", 6) == 0 || strncmp(argv[i], "-NS", 3) == 0)
+            ++i; // a Cocoa default with its value
         else {
             fprintf(stderr, "usage: " RECOMP_APP_NAME " [--exe <" RECOMP_EXECUTABLE
                             ">] [--launcher] [--version] [--probe-layout]\n");
@@ -2269,9 +2276,10 @@ int main(int argc, char **argv) {
         }
     }
 #ifdef __APPLE__
-    if (!host_layout().developer) { // opened from the Finder: what is said goes into a file beside the profile
+    if (!host_layout().developer && !getenv("RECOMP_SETUP_PAGE")) { // opened from the Finder: what is said goes into a file beside the profile
         struct stat out, null;
         if (fstat(1, &out) == 0 && stat("/dev/null", &null) == 0 && out.st_rdev == null.st_rdev) {
+            os_mkdir(host_layout().profile_dir.c_str()); // the very first run
             const std::string log = host_layout().profile_dir + "/last-run.log";
             rename(log.c_str(), (host_layout().profile_dir + "/previous-run.log").c_str());
             if (freopen(log.c_str(), "w", stdout))
@@ -2330,6 +2338,38 @@ int main(int argc, char **argv) {
 #endif
         return 2;
     }
+#ifdef RECOMP_GAME_BUILD_ID
+    // The game's code is a library built on this Mac, never part of the app.
+    {
+        SetupNeeds needs;
+        needs.game = game.exe.empty();
+        if (game.source == GamePathSource::Saved)
+            needs.source = game.exe;
+        needs.build = game_module_state() != GameModuleState::Ready;
+        std::string module_error;
+        if (!needs.game && !needs.build && game_module_load(module_error) != GameModuleState::Ready) {
+            fprintf(stderr, RECOMP_APP_NAME ": %s\n", module_error.c_str());
+            needs.build = needs.again = true;
+            if (getenv("RECOMP_SETUP_DONE"))
+                needs.error = module_error;
+        }
+        if (const char *error = getenv("RECOMP_SETUP_ERROR")) { // setup_repair
+            needs.build = needs.again = true;
+            needs.error = error;
+        }
+        needs.files = setup_wants_files();
+        if (needs.game || needs.build || needs.files || setup_must_move())
+            return setup_run(needs);
+        // Held until this process ends: a second game would write the same saves, and the builder
+        // (which takes the same lock) would replace the files of this one.
+        const int lock = open((host_layout().data_dir + "/.build.lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+        if (lock >= 0 && flock(lock, LOCK_EX | LOCK_NB) != 0) {
+            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, RECOMP_GAME_NAME,
+                                     "The game is already running, or being built.", nullptr);
+            return 2;
+        }
+    }
+#endif
     if (game.source == GamePathSource::Checkout &&
         os_chdir(host_layout().checkout_root.c_str()) != 0)
         fprintf(stderr, "[host] could not enter %s\n", host_layout().checkout_root.c_str());
@@ -2339,6 +2379,10 @@ int main(int argc, char **argv) {
         fprintf(stderr, RECOMP_APP_NAME ": SDL_Init failed: %s\n", SDL_GetError());
         return 3;
     }
+#ifdef RECOMP_GAME_BUILD_ID
+    game_icon_show();
+    setup_add_menu();
+#endif
     os_audio_on_service_restart(audio_service_restarted);
     // While the settings page is up it owns the pad; the game sees nothing held.
     controls::gamepad_set_suppressed_query([] { return mods_page_visible(); });
@@ -2347,6 +2391,11 @@ int main(int argc, char **argv) {
     if (!g_gpu) {
         fprintf(stderr, RECOMP_APP_NAME ": no GPU device is available (%s)\n",
                 gpu::default_backend_name());
+#ifdef RECOMP_GAME_BUILD_ID
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, RECOMP_GAME_NAME, "This Mac has no usable Metal graphics.",
+                                 nullptr);
+        return 3;
+#endif
         // The launcher still runs, drawn in software: the game can be
         // imported, and the player is told why it cannot start here.
         int mode = 0;
@@ -2398,7 +2447,11 @@ int main(int argc, char **argv) {
     // so a touch can open it.
     {
         const bool mobile = !platform_ui_pointer_capture_supported();
+#ifdef RECOMP_GAME_BUILD_ID
+        const bool asked = false; // the setup window does this app's importing
+#else
         const bool asked = launcher::requested(argc, argv);
+#endif
         if (game.exe.empty() || asked || mobile) {
             auto platform = launcher::make_platform(g_window);
             launcher::RunOptions options;
@@ -2498,6 +2551,10 @@ int main(int argc, char **argv) {
     if (!boot_load(options)) {
         host_present_stop();
         fprintf(stderr, RECOMP_APP_NAME ": %s\n", loader_error());
+#ifdef RECOMP_GAME_BUILD_ID
+        SDL_HideWindow(g_window);
+        setup_repair(loader_error()); // a file of the game or of its build is damaged
+#endif
         return 2;
     }
     printf(RECOMP_APP_NAME ": %s, entry %08x\n", loader_exe_path().c_str(), loader_entry_point());

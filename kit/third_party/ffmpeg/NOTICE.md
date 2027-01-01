@@ -35,6 +35,7 @@ set -- \
   --enable-decoder=bink,binkaudio_rdft,binkaudio_dct,smacker,smackaud \
   --enable-decoder=wmv1,wmv2,wmv3,vc1,wmav1,wmav2,wmapro,mp3,mp3float \
   --enable-decoder=msmpeg4v1,msmpeg4v2,msmpeg4v3,indeo5,vorbis,adpcm_ima_wav,pcm_s16le,pcm_u8 \
+  --enable-encoder=ac3 --enable-decoder=ac3 \
   --enable-demuxer=bink,smacker,asf,mp3,avi,ogg --enable-parser=vc1,mpegaudio \
   --enable-protocol=file \
   --disable-autodetect --disable-xlib --disable-libxcb --disable-sdl2 \
@@ -46,8 +47,12 @@ macOS uses CMake's selected C compiler (`/usr/bin/cc` in the verified build):
 
 ```sh
 /bin/sh "$SOURCE_DIR/configure" "$@" \
-  --install-name-dir=@rpath --cc="$CMAKE_C_COMPILER"
+  --install-name-dir=@rpath --cc="$CMAKE_C_COMPILER" \
+  --extra-cflags=-mmacosx-version-min=13.0 --extra-ldflags=-mmacosx-version-min=13.0
 ```
+
+There the prefix is `/ffmpeg`, installed with `make install DESTDIR=...`, so that the
+libraries name no folder of the machine that built them.
 
 On x86_64 desktop targets, append `--disable-x86asm` so nasm/yasm is not required.
 

@@ -1,0 +1,4 @@
+NSDownloadsFolderUsageDescription = "В этой папке лежат части установщика.";
+NSDesktopFolderUsageDescription = "В этой папке лежат части установщика.";
+NSDocumentsFolderUsageDescription = "В этой папке лежат части установщика.";
+NSRemovableVolumesUsageDescription = "В этой папке лежат части установщика.";

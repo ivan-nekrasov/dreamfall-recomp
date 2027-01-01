@@ -139,6 +139,11 @@ include(cmake/Warnings.cmake)
 include(cmake/Plugins.cmake)
 include(cmake/BuiltinMods.cmake)
 include(cmake/Translate.cmake)
+if(APPLE)
+  # __FILE__ in a shipped app must not name the folders of whoever built it.
+  # After Translate.cmake: the generated code has none and is slow to compile.
+  add_compile_options(-ffile-prefix-map=${POP_ROOT}/= -ffile-prefix-map=${CMAKE_BINARY_DIR}/=)
+endif()
 include(cmake/MacBundle.cmake)
 include(cmake/IosBundle.cmake)
 include(cmake/Dependencies.cmake)

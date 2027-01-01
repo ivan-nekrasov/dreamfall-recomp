@@ -271,8 +271,7 @@ std::string mods_display_line(DisplayRow row) {
         break;
     case DISPLAY_FPS:
         result = "Frame limit: " +
-                 (desired[row] ? std::to_string(rates[desired[row]]) + (rates[desired[row]] > 60 ? " FPS (experimental)" : " FPS")
-                               : "original");
+                 (desired[row] ? std::to_string(rates[desired[row]]) + " FPS" : "none");
         break;
     case DISPLAY_OVERLAY:
         result = std::string("Performance overlay: ") +

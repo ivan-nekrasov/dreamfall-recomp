@@ -12,6 +12,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 import copy_layouts  # noqa: E402
+import game_config  # noqa: E402
 
 GENERAL_MIDI = ROOT / "third_party/soundfonts/generaluser-gs/GeneralUser-GS.sf2"
 
@@ -54,6 +55,8 @@ def main():
     parser.add_argument("--pack", type=Path, default=None)
     parser.add_argument("--ffmpeg-library", type=Path, action="append", default=[],
                         help="FFmpeg shared library to copy into Contents/Frameworks (repeatable)")
+    parser.add_argument("--engine-only", action="store_true",
+                        help="The game's code is a separate library: put nothing derived from the game into the app")
     args = parser.parse_args()
     if args.pack is None:
         args.pack = Path(os.environ.get("RECOMP_TEXTURE_PACK_DIR") or args.build_root / "texture-pack")
@@ -67,13 +70,22 @@ def main():
     if probes.is_file():
         shutil.copy(probes, resources / "classic-modes.json")
     # The General MIDI bank for a game that ships none, with its licence.
-    shutil.copy2(GENERAL_MIDI, resources / "general-midi.sf2")
-    shutil.copy2(GENERAL_MIDI.parent / "LICENSE", resources / "general-midi-LICENSE.txt")
+    general_midi = (resources / "general-midi.sf2", resources / "general-midi-LICENSE.txt")
+    if game_config.load(args.game_dir)["bundle"]["general_midi"]:
+        shutil.copy2(GENERAL_MIDI, general_midi[0])
+        shutil.copy2(GENERAL_MIDI.parent / "LICENSE", general_midi[1])
+    else:
+        for path in general_midi:
+            path.unlink(missing_ok=True)
     # The game's shipped on-screen control layouts, when it has any (spec section 5).
     copy_layouts.copy_layouts(args.game_dir, resources / "controls")
     # The translation index the mod loader reads, when this build has one.
     fresh = args.build_root / "recomp/symbols.json"
-    if fresh.is_file():
+    if args.engine_only:
+        # An earlier build of this bundle may have left them.
+        (resources / "symbols.json").unlink(missing_ok=True)
+        shutil.rmtree(resources / "texture-pack", ignore_errors=True)
+    elif fresh.is_file():
         shutil.copy(fresh, resources / "symbols.json")
     else:
         # A stub build has no translation and therefore no symbol table; the
@@ -83,14 +95,21 @@ def main():
     if core.is_dir():
         subprocess.run([sys.executable, str(ROOT / "tools/recomp/build_core.py"), "--source", str(core),
                         "--dest", str(resources / "mods/core"), "--cc", args.cc], check=True, cwd=ROOT)
-    # A game may draw its icon from the player's own files: tools/make_icon.py <original> <out.icns>.
-    icon, original = args.game_dir / "tools/make_icon.py", args.game_dir / "original"
-    if icon.is_file() and original.is_dir():
-        subprocess.run([sys.executable, str(icon), str(original), str(resources / "AppIcon.icns")], check=True)
-    if (args.pack / "manifest.json").is_file():
+    # The app's own icon, which holds nothing of the game.
+    icon = args.game_dir / "app/AppIcon.icns"
+    if icon.is_file():
+        shutil.copy2(icon, resources / "AppIcon.icns")
+    if args.engine_only:
+        for language in ("en", "ru"):  # the setup window's text
+            shutil.copytree(ROOT / "host/setup" / (language + ".lproj"), resources / (language + ".lproj"),
+                            dirs_exist_ok=True)
+    if (args.pack / "manifest.json").is_file() and not args.engine_only:
         subprocess.run([sys.executable, str(ROOT / "tools/recomp/package_texture_pack.py"),
                         str(args.pack), str(resources / "texture-pack")], check=True, cwd=ROOT)
     bundle_ffmpeg(contents, args.ffmpeg_library)
+    if args.engine_only:
+        # The debug map names every object file by its path; function names stay for crash reports.
+        subprocess.run(["strip", "-S", str(contents / "MacOS" / args.name)], check=True, stderr=subprocess.DEVNULL)
     # Seal after every resource is in place: the linker signature alone does
     # not cover the resource envelope.
     subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(args.bundle)], check=True)

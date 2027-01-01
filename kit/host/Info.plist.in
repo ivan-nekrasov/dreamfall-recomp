@@ -2,8 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
     <key>CFBundleName</key>
-    <string>@RECOMP_APP_NAME@</string>
+    <string>@RECOMP_SHORT_NAME@</string>
     <key>CFBundleDisplayName</key>
     <string>@RECOMP_GAME_NAME@</string>
     <key>CFBundleIdentifier</key>
@@ -18,10 +20,22 @@
     <string>@RECOMP_BUNDLE_BUILD_VERSION@</string>
     <key>CFBundleShortVersionString</key>
     <string>@RECOMP_BUNDLE_SHORT_VERSION@</string>
+    <key>NSHumanReadableCopyright</key>
+    <string>@RECOMP_ABOUT@</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.games</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>The installer’s parts lie in this folder.</string>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>The installer’s parts lie in this folder.</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>The installer’s parts lie in this folder.</string>
+    <key>NSRemovableVolumesUsageDescription</key>
+    <string>The installer’s parts lie in this folder.</string>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
 </dict>

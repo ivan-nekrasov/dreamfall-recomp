@@ -1,0 +1,4 @@
+NSDownloadsFolderUsageDescription = "The installer’s parts lie in this folder.";
+NSDesktopFolderUsageDescription = "The installer’s parts lie in this folder.";
+NSDocumentsFolderUsageDescription = "The installer’s parts lie in this folder.";
+NSRemovableVolumesUsageDescription = "The installer’s parts lie in this folder.";

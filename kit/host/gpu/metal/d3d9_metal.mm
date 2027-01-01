@@ -571,8 +571,10 @@ class ShaderWarm {
     }
     static MTLCompileOptions *options() {
         MTLCompileOptions *opts = [MTLCompileOptions new];
+#if __has_include(<Metal/MTLResidencySet.h>) // the SDK of macOS 15 or later
         if (@available(macOS 15.0, iOS 18.0, *))
             opts.mathMode = MTLMathModeSafe;
+#endif
         // TEST ONLY: a per-run salt makes every compile miss the system Metal cache (a controlled
         // cold start without deleting any system cache).
         if (const char *salt = recomp_env("D3D9_SHADER_SALT"); salt && *salt)
