@@ -4,13 +4,15 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Dreamfall: The Longest Journey for Mac (Apple silicon)</title>
 <meta name="description" content="Play Dreamfall: The Longest Journey natively on a Mac with Apple silicon. Free, open source: drop your GOG installer on the app and play. No Wine, no emulator.">
+<meta name="google-site-verification" content="DZe2hfgckUyr7nhFTthW3cHcuMW6-NbmVPLesy0yTt4">
 <link rel="canonical" href="https://ivan-nekrasov.github.io/dreamfall-recomp/">
 <link rel="icon" href="icon.png">
+<link rel="preload" href="site/cinzel.woff2" as="font" type="font/woff2" crossorigin>
 <meta property="og:type" content="website">
 <meta property="og:title" content="Dreamfall: The Longest Journey for Mac">
 <meta property="og:description" content="Drop your GOG installer on the app and play. Native on Apple silicon, with Metal.">
 <meta property="og:url" content="https://ivan-nekrasov.github.io/dreamfall-recomp/">
-<meta property="og:image" content="https://ivan-nekrasov.github.io/dreamfall-recomp/screenshots/guardians_realm.jpg">
+<meta property="og:image" content="https://ivan-nekrasov.github.io/dreamfall-recomp/site/preview.jpg">
 <meta name="twitter:card" content="summary_large_image">
 <script type="application/ld+json">
 {
@@ -22,56 +24,119 @@
   "operatingSystem": "macOS 13 or later, Apple silicon",
   "url": "https://ivan-nekrasov.github.io/dreamfall-recomp/",
   "downloadUrl": "https://github.com/ivan-nekrasov/dreamfall-recomp/releases/latest",
-  "image": "https://ivan-nekrasov.github.io/dreamfall-recomp/screenshots/guardians_realm.jpg",
+  "image": "https://ivan-nekrasov.github.io/dreamfall-recomp/site/preview.jpg",
   "license": "https://github.com/ivan-nekrasov/dreamfall-recomp/blob/main/LICENSE",
   "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
 }
 </script>
 <style>
-  :root { color-scheme: dark; }
-  body { margin: 0 auto; max-width: 760px; padding: 56px 20px; background: #0d1326; color: #dfe3ee;
+  @font-face { font-family: Cinzel; src: url(site/cinzel.woff2) format("woff2"); font-weight: 400 700; font-display: swap; }
+  :root { --night: #1b212d; --dusk: #2a3242; --sail: #f1e6cd; --cloud: #c3c9d6; --rose: #f2bfae; }
+  * { box-sizing: border-box; min-width: 0; }
+  body { margin: 0; background: var(--night); color: var(--cloud); color-scheme: dark;
          font: 17px/1.6 -apple-system, system-ui, sans-serif; }
-  header { text-align: center; }
-  h1 { margin: 16px 0 8px; font-size: 34px; line-height: 1.2; color: #fff; text-wrap: balance; }
-  h2 { margin: 44px 0 8px; font-size: 22px; color: #fff; }
-  a { color: #9dbcff; }
-  img { display: block; width: 100%; height: auto; border-radius: 10px; }
-  header img { width: 112px; margin: 0 auto; }
-  .get { display: inline-block; margin: 16px 0 8px; padding: 12px 28px; border-radius: 999px; background: #f1ead8;
-         color: #0d1326; font-weight: 600; text-decoration: none; }
-  .small { font-size: 14px; color: #a3abc0; }
-  .shots { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; margin-top: 40px; }
+  img { display: block; width: 100%; height: auto; }
+  h1, h2, h3 { margin: 0; color: #fff; font-family: Cinzel, Georgia, serif; font-weight: 500; line-height: 1.12; text-wrap: balance; }
+  h2 { font-size: clamp(28px, 4vw, 44px); }
+  h3 { font-size: 22px; }
+  p { margin: 12px 0 0; max-width: 62ch; text-wrap: pretty; }
+  a { color: var(--rose); text-underline-offset: 3px; }
+  :focus-visible { outline: 3px solid var(--rose); outline-offset: 3px; }
+  .band, .hero { padding-inline: max(6vw, 20px, (100% - 1240px) / 2); }
+  .band { padding-block: clamp(56px, 8vw, 112px); }
+  .get { display: inline-block; padding: 14px 30px; border-radius: 999px; background: var(--sail); color: #1b212d;
+         font-weight: 600; text-decoration: none; }
+  .get:hover { background: #fff; }
+
+  .hero { position: relative; display: grid; align-items: center; min-height: min(100svh, 1100px); padding-block: 96px; overflow: hidden; }
+  .hero > img { position: absolute; inset: 0; height: 100%; object-fit: cover; object-position: 78% 50%; }
+  .hero::after { content: ""; position: absolute; inset: 0; background:
+    linear-gradient(to top, var(--night), transparent 22%), linear-gradient(90deg, #1b212dd9, #1b212d80 42%, transparent 66%); }
+  .hero div { position: relative; z-index: 1; max-width: 620px; color: #fff; }
+  .hero h1 span { display: block; font-size: clamp(44px, 8.4vw, 116px); line-height: 1; margin-left: -.04em; }
+  .hero h1 { font-size: clamp(21px, 2.7vw, 36px); }
+  .hero p { font-size: 19px; max-width: 44ch; margin: 22px 0 28px; }
+  .hero small { display: block; margin-top: 18px; font-size: 15px; color: #e3e6ee; }
+
+  .steps { display: grid; grid-template-columns: repeat(2, 1fr); gap: 48px 40px; margin-top: 48px; }
+  .steps img { border-radius: 12px; box-shadow: 0 24px 60px #0007; margin-bottom: 26px; }
+  .steps + p { margin-top: 48px; }
+  .worlds { display: grid; grid-template-columns: repeat(2, 1fr); }
+  figure { position: relative; margin: 0; }
+  figcaption { position: absolute; left: 0; bottom: 0; right: 0; padding: 56px max(2vw, 20px) 16px; color: #fff; font-size: 15px;
+               background: linear-gradient(transparent, #000c); }
+  .facts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 32px 48px; }
+  .ask { background: var(--dusk); }
+  .ask dl { display: grid; grid-template-columns: repeat(2, 1fr); gap: 36px 64px; margin-block: 40px 0; }
+  .ask dt { color: #fff; font-weight: 600; }
+  .ask dd { margin: 6px 0 0; }
+  footer { font-size: 15px; }
+  @media (max-width: 760px) {
+    .steps, .worlds, .facts, .ask dl { grid-template-columns: 1fr; }
+    .hero { align-items: end; padding-bottom: 40px; }
+    .hero > img { height: 62%; object-position: 74% 50%; }
+    .hero::after { background: linear-gradient(to top, var(--night) 39%, transparent 58%); }
+  }
 </style>
 
-<header>
-  <img src="icon.png" width="256" height="256" alt="">
-  <h1>Dreamfall: The Longest Journey for Mac</h1>
-  <p>The 2006 adventure, running natively on Apple silicon. No Wine, no Rosetta, no emulator.</p>
-  <a class="get" href="https://github.com/ivan-nekrasov/dreamfall-recomp/releases/latest">Download for Mac</a>
-  <p class="small">Free and open source. macOS 13 or later, M1 or later. You need your own GOG copy of the game.</p>
+<header class="hero">
+  <img src="site/airship.webp" width="2560" height="1216" alt="An airship over a sea of clouds, from Dreamfall running on a Mac" fetchpriority="high">
+  <div>
+    <h1><span>Dreamfall</span> The Longest Journey for Mac</h1>
+    <p>The 2006 adventure, running natively on Apple silicon. Bring your GOG copy. The app does the rest.</p>
+    <a class="get" href="https://github.com/ivan-nekrasov/dreamfall-recomp/releases/latest">Download for Mac</a>
+    <small>Free and open source. macOS 13 or later, M1 or later.</small>
+  </div>
 </header>
 
-<div class="shots">
-  <img src="screenshots/guardians_realm.jpg" width="1600" height="884" alt="The Realm of the Guardian in Dreamfall on a Mac">
-  <img src="screenshots/harbour.jpg" width="1600" height="884" alt="Dark People's City in Dreamfall on a Mac">
-  <img src="screenshots/airship.jpg" width="1600" height="884" alt="An airship over the clouds in Dreamfall on a Mac">
-  <img src="screenshots/jiva.jpg" width="1600" height="884" alt="The reception at JIVA in Dreamfall on a Mac">
-</div>
+<main>
+<section class="band">
+  <h2>How to play Dreamfall on a Mac</h2>
+  <div class="steps">
+    <div>
+      <img src="site/drop.webp" width="1280" height="780" loading="lazy" alt="The app's window: Drop your GOG installer here">
+      <h3>Drop your installer</h3>
+      <p>The setup file from <a href="https://www.gog.com/en/game/dreamfall_the_longest_journey">GOG</a>, with its <code>.bin</code> file beside it, or a folder with the installed game. It is only read, never changed.</p>
+    </div>
+    <div>
+      <img src="site/build.webp" width="1280" height="780" loading="lazy" alt="The app's window: the game is unpacked, checked, translated and built for Apple silicon">
+      <h3>Play a few minutes later</h3>
+      <p>The app translates the game's Windows code into a Mac program, once. Nothing is downloaded and nothing is sent.</p>
+    </div>
+  </div>
+  <p><strong>The first time,</strong> macOS will say it cannot check the app, because it is not registered with Apple. Close the message, then choose <em>System Settings → Privacy &amp; Security → Open Anyway</em>.</p>
+</section>
 
-<h2>How to play Dreamfall on a Mac</h2>
-<ol>
-  <li>Download the app and open it. macOS will say it cannot check it: choose <em>System Settings → Privacy &amp; Security → Open Anyway</em>, once.</li>
-  <li>Drop your <a href="https://www.gog.com/en/game/dreamfall_the_longest_journey">GOG installer</a> on the window, with its <code>.bin</code> file beside it.</li>
-  <li>Wait a few minutes while the app builds the game from your copy, then play.</li>
-</ol>
+<section class="worlds" aria-label="Screenshots">
+  <figure><img src="site/guardian.webp" width="1600" height="900" loading="lazy" alt="A glade with a portal in the Realm of the Guardian"><figcaption>The Realm of the Guardian</figcaption></figure>
+  <figure><img src="site/harbour.webp" width="1600" height="900" loading="lazy" alt="A boat among giant trees in the harbour of the Dark People's City"><figcaption>The harbour of the Dark People's City</figcaption></figure>
+  <figure><img src="site/jiva.webp" width="1600" height="900" loading="lazy" alt="The violet reception desk of JIVA"><figcaption>The reception at JIVA</figcaption></figure>
+  <figure><img src="site/mothertree.webp" width="1600" height="900" loading="lazy" alt="A hooded figure in a glowing blue hall of roots"><figcaption>The Mother Tree</figcaption></figure>
+</section>
 
-<h2>What you get</h2>
-<p>Your display's own resolution, up to 120 Hz, HDR where the screen has it, true proportions on wide screens, smoother leaves and hair, and Xbox, DualSense and Switch Pro controllers. Press F10 to go back to the look of 2006.</p>
+<section class="band">
+  <div class="facts">
+    <div><h3>Your whole display</h3><p>Native resolution, up to 120 Hz, HDR where the screen has it, and true proportions on wide screens.</p></div>
+    <div><h3>A cleaner picture</h3><p>Smooth leaves and hair, no banding in fog and night skies. Press F10 and switch it off for the exact look of 2006.</p></div>
+    <div><h3>Your controller</h3><p>Xbox, DualSense and Switch Pro controllers work as soon as you connect them.</p></div>
+  </div>
+</section>
 
-<h2>Questions</h2>
-<p><strong>Is the game included?</strong> No. The app holds no part of it and translates your own copy, on your Mac, without the internet.</p>
-<p><strong>Does the Steam or disc version work?</strong> Not yet. Only GOG 1.0 (18470).</p>
-<p><strong>Can I finish the game?</strong> Nobody has yet on this port. It is early but playable, tested on an M4 Pro. <a href="https://github.com/ivan-nekrasov/dreamfall-recomp/issues">Reports</a> are welcome.</p>
+<section class="band ask">
+  <h2>Before you download</h2>
+  <dl>
+    <div><dt>Is the game included?</dt><dd>No. The app holds no part of it. You need your own copy from GOG, version 1.0 (18470).</dd></div>
+    <div><dt>Does the Steam or disc version work?</dt><dd>Not yet.</dd></div>
+    <div><dt>Is it Wine or an emulator?</dt><dd>No. The game's code becomes native ARM64 code before it ever runs, and its Direct3D 9 graphics are drawn with Metal.</dd></div>
+    <div><dt>Can I finish the game?</dt><dd>Nobody has yet on this port. It is early but playable, tested on an M4 Pro. <a href="https://github.com/ivan-nekrasov/dreamfall-recomp/issues">Reports from other Macs</a> are welcome.</dd></div>
+    <div><dt>How much space does it take?</dt><dd>Keep about 10 GB free. Everything is in one folder, and the app can remove it and keep your saves.</dd></div>
+    <div><dt>Which languages?</dt><dd>Those of your copy. GOG's has English, German and Norwegian.</dd></div>
+  </dl>
+</section>
+</main>
 
-<p class="small">An unofficial, non-commercial fan project, not affiliated with or endorsed by Funcom. <a href="https://github.com/ivan-nekrasov/dreamfall-recomp">Source code on GitHub</a>, MIT License.</p>
+<footer class="band">
+  <a class="get" href="https://github.com/ivan-nekrasov/dreamfall-recomp/releases/latest">Download for Mac</a>
+  <p><a href="https://github.com/ivan-nekrasov/dreamfall-recomp">Source code on GitHub</a>, MIT License. An unofficial, non-commercial fan project, not affiliated with or endorsed by Funcom. Dreamfall: The Longest Journey belongs to its owners.</p>
+</footer>
 </html>
