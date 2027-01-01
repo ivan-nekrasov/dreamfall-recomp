@@ -31,7 +31,7 @@ FetchContent_MakeAvailable(SDL3)
 # glslang compiles the Direct3D 9 renderer's GLSL to SPIR-V at run time
 # (host/gpu/vulkan/d3d9_vulkan.cpp): every platform that renders on Vulkan.
 set(RECOMP_D9_VULKAN OFF)
-if(NOT IOS AND NOT EMSCRIPTEN)
+if(NOT APPLE AND NOT EMSCRIPTEN)
   set(RECOMP_D9_VULKAN ON)
   set(ENABLE_OPT OFF CACHE BOOL "" FORCE)
   set(ENABLE_HLSL OFF CACHE BOOL "" FORCE)
@@ -94,8 +94,16 @@ if(RECOMP_VIDEO)
     find_program(RECOMP_FFMPEG_MAKE NAMES make REQUIRED)
   endif()
   set(RECOMP_FFMPEG_PREFIX "${CMAKE_BINARY_DIR}/ffmpeg")
+  # FFmpeg keeps its configure line in every library: on Apple systems, whose libraries are found by @rpath, the
+  # prefix is a neutral one and the folder it is really installed to comes with `make install`.
+  set(RECOMP_FFMPEG_NAMED_PREFIX ${RECOMP_FFMPEG_PREFIX})
+  set(RECOMP_FFMPEG_DESTDIR)
+  if(APPLE)
+    set(RECOMP_FFMPEG_NAMED_PREFIX /ffmpeg)
+    set(RECOMP_FFMPEG_DESTDIR DESTDIR=${CMAKE_BINARY_DIR})
+  endif()
   set(RECOMP_FFMPEG_CONFIGURE
-    --prefix=${RECOMP_FFMPEG_PREFIX}
+    --prefix=${RECOMP_FFMPEG_NAMED_PREFIX}
     --enable-shared --disable-static --disable-programs --disable-doc
     --disable-everything --disable-avdevice --disable-avfilter
     --disable-swscale --disable-swresample --disable-postproc --disable-network
@@ -147,7 +155,9 @@ if(RECOMP_VIDEO)
       "--extra-ldflags=-Wl,-z,max-page-size=16384")
   elseif(APPLE)
     list(APPEND RECOMP_FFMPEG_CONFIGURE
-      --install-name-dir=@rpath --cc=${CMAKE_C_COMPILER})
+      --install-name-dir=@rpath --cc=${CMAKE_C_COMPILER}
+      --extra-cflags=-mmacosx-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET}
+      --extra-ldflags=-mmacosx-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET})
   elseif(WIN32 AND CMAKE_CROSSCOMPILING)
     # configure must not run Windows probes on the POSIX build host or use
     # its native binutils. Select every tool from the llvm-mingw toolchain.
@@ -234,7 +244,7 @@ if(RECOMP_VIDEO)
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
     CONFIGURE_COMMAND ${RECOMP_FFMPEG_ENV} ${RECOMP_FFMPEG_SHELL} <SOURCE_DIR>/configure ${RECOMP_FFMPEG_CONFIGURE}
     BUILD_COMMAND ${RECOMP_FFMPEG_ENV} ${RECOMP_FFMPEG_MAKE} -j8
-    INSTALL_COMMAND ${RECOMP_FFMPEG_ENV} ${RECOMP_FFMPEG_MAKE} install
+    INSTALL_COMMAND ${RECOMP_FFMPEG_ENV} ${RECOMP_FFMPEG_MAKE} install ${RECOMP_FFMPEG_DESTDIR}
     BUILD_BYPRODUCTS ${RECOMP_FFMPEG_LIBRARIES} ${RECOMP_FFMPEG_IMPLIBRARIES})
   if(WIN32)
     # Windows finds a DLL beside the executable: every host and test binary

@@ -18,6 +18,9 @@
     {
       "name": "macos",
       "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_OSX_DEPLOYMENT_TARGET": "13.0"
+      },
       "condition": {
         "type": "equals",
         "lhs": "${hostSystemName}",

@@ -1,6 +1,5 @@
-"""The host's platform boundary: Objective-C++ and Apple frameworks live only
-under host/gpu/metal/ and in the host's own platform file for iPadOS,
-host/sdl/platform_ui_ios.mm (see host/sdl/platform_ui.h). Everything else in
+"""Objective-C++ and Apple frameworks live only under host/gpu/metal/ and in
+the host's platform-specific files for iPadOS and macOS. Everything else in
 the host is portable C++ over gpu/gpu.h, SDL3 and the platform layer."""
 import re
 import unittest
@@ -11,7 +10,14 @@ HOST = ROOT / "host"
 APPLE = re.compile(r"#import\b|<Metal/|<AppKit/|<Cocoa/|<AVFoundation/|<AudioToolbox/|<CoreText/|<CoreVideo/|<QuartzCore/")
 
 
-PLATFORM_FILES = {"host/sdl/platform_ui_ios.mm"}
+PLATFORM_FILES = {
+    "host/sdl/platform_ui_ios.mm",
+    "host/sdl/menu_glass_mac.mm",
+    "host/sdl/perf_glass_mac.mm",
+    "host/sdl/os_display_macos.mm",
+    "host/sdl/update_mac.mm",
+    "host/setup/setup_mac.mm",
+}
 
 
 def outside_metal(path: Path) -> bool:

@@ -229,7 +229,9 @@ def load(game_dir):
         value = launcher.setdefault(key, [])
         if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
             raise ValueError("%s: [launcher] %s must be a list of strings" % (source, key))
-    for key in ("title", "store", "edition"):
+    launcher.setdefault("about", "")  # a line for the About window
+    launcher.setdefault("project", "")  # the port's own page, for the Help menu
+    for key in ("title", "store", "edition", "project"):
         if not isinstance(launcher[key], str):
             raise ValueError("%s: [launcher] %s must be a string" % (source, key))
     size = launcher.setdefault("size_gb", 0)  # the installed game, as the setup window states it

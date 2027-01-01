@@ -1,5 +1,22 @@
 # Changelog
 
+## An app that builds its game on the player's Mac (macOS)
+
+- `[game] library`: the app ships without game code, symbols or game art. It loads
+  a library from `<data>/bin/<build id>/`. The build id covers the translator, its
+  inputs, the runtime headers and the compiler's flags; a library made for another
+  version is never opened.
+- `builder/build_game.py` makes `<data>/game` and the library from a GOG installer
+  or a folder, with the Python, the C compiler and the unpacker inside the app.
+  Each step is finished by a rename, and a stop at any moment loses nothing.
+- `host/setup`: a native first window takes the installer, shows progress, and
+  builds again by itself after an update that needs it. English and Russian.
+- `tools/package_mac.py` and `tools/check_package.py`: the disk image, and proof
+  that it holds nothing of a game and runs on the macOS it promises.
+- `tools/recomp/translate.py` is 2.9 times faster with identical output.
+- macOS builds target macOS 13; before, they targeted the system they were built on.
+- No binary carries a path of the machine that built it.
+
 ## Bounded capture reliability (diagnostic only)
 
 - Opt-in D3D9_CAPTURE_SESSION uses explicit F8 arm/trigger, three repeatable

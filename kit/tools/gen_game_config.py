@@ -106,7 +106,11 @@ def render_header(cfg):
     launcher = cfg["launcher"]
     lines.append("#define RECOMP_LAUNCHER_TITLE %s" % c_string(launcher["title"]))
     lines.append("#define RECOMP_LAUNCHER_STORE_URL %s" % c_string(launcher["store"]))
+    language = cfg.get("language", {"file": "", "keys": []})
+    lines.append("#define RECOMP_LANGUAGE_FILE %s" % c_string(language["file"]))
+    lines.append("#define RECOMP_LANGUAGE_KEYS %s" % c_string("|".join(language["keys"])))
     lines.append("#define RECOMP_LAUNCHER_SIZE_GB %d" % launcher["size_gb"])
+    lines.append("#define RECOMP_LAUNCHER_PROJECT %s" % c_string(launcher["project"]))
     lines.append("#define RECOMP_LAUNCHER_EDITION %s" % c_string(launcher["edition"]))
     lines.append("#define RECOMP_LAUNCHER_INSTALL_NAMES %s" % c_string_list(launcher["install_names"]))
     lines.append("#define RECOMP_LAUNCHER_GOG_IDS %s" % c_string_list(launcher["gog_ids"]))
@@ -141,6 +145,7 @@ def render_cmake(cfg):
     lines.append("set(RECOMP_HEAP_EXTRA_BASE %s)" % c_hex(game["heap_extra_base"]))
     lines.append("set(RECOMP_HEAP_EXTRA_SIZE %s)" % c_hex(game["heap_extra_size"]))
     lines.append('set(RECOMP_SHORT_NAME "%s")' % game["short_name"])
+    lines.append('set(RECOMP_ABOUT "%s")' % cfg["launcher"]["about"])
     lines.append('set(RECOMP_GAME_LIBRARY "%s")' % game["library"])
     # The generated sources include this header before they define FN_<addr>,
     # which is how a game replaces one translated function with a native one.
