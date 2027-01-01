@@ -232,12 +232,19 @@ def load(game_dir):
     for key in ("title", "store", "edition"):
         if not isinstance(launcher[key], str):
             raise ValueError("%s: [launcher] %s must be a string" % (source, key))
+    size = launcher.setdefault("size_gb", 0)  # the installed game, as the setup window states it
+    if type(size) is not int or size < 0:
+        raise ValueError("%s: [launcher] size_gb must be a non-negative integer" % source)
     min_free = launcher.setdefault("min_free_mb", 0)
     if not isinstance(min_free, int) or min_free < 0:
         raise ValueError("%s: [launcher] min_free_mb must be a non-negative integer" % source)
     setup_dirs = cfg.setdefault("setup", {}).setdefault("required_dirs", [])
     if not isinstance(setup_dirs, list):
         raise ValueError("%s: [setup] required_dirs must be a list" % source)
+    # Files without which a copy of the game is not whole, however right its executable.
+    files = cfg["setup"].setdefault("required_files", [])
+    if not isinstance(files, list) or not all(isinstance(v, str) for v in files):
+        raise ValueError("%s: [setup] required_files must be a list of strings" % source)
     globals_path = game_dir / translate.get("globals", "globals.toml")
     with globals_path.open("rb") as fh:
         cfg["globals"] = tomllib.load(fh).get("globals", {})
