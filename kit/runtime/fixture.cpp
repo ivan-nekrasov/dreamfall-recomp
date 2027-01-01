@@ -114,7 +114,7 @@ const uint32_t UNIT_STRIDE = 179;
 const uint32_t UNIT_COUNT = 2000;
 
 std::string g_out_dir = "build/recomp/parity/native";
-std::string g_data_dir = RECOMP_DEVELOPER_GAME_DIR;
+std::string g_data_dir = RECOMP_DEVELOPER_GAME_DIR; // a developer tool, never shipped
 
 // ---------------------------------------------------------------------------
 // Small helpers

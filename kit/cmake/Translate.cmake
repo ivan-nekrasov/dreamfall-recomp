@@ -12,6 +12,25 @@ if(POP_TRANSLATE STREQUAL "STUB")
     message(FATAL_ERROR "tools/gen_stub_translation.py failed")
   endif()
 endif()
+# [game] library: the macOS app ships without game code and loads the library
+# builder/build_game.py makes of the translation. Everything else links it in.
+set(POP_GAME_LIBRARY "")
+if(APPLE AND NOT IOS AND NOT POP_TRANSLATE STREQUAL "STUB")
+  set(POP_GAME_LIBRARY "${RECOMP_GAME_LIBRARY}")
+endif()
+if(POP_GAME_LIBRARY)
+  # The id the app and the library must share, from tracked files alone.
+  execute_process(
+    COMMAND ${Python3_EXECUTABLE} ${POP_ROOT}/tools/recomp/build_id.py --game-dir ${RECOMP_GAME_DIR} --inputs
+    OUTPUT_VARIABLE POP_BUILD_ID_OUTPUT RESULT_VARIABLE POP_BUILD_ID_RESULT OUTPUT_STRIP_TRAILING_WHITESPACE)
+  if(NOT POP_BUILD_ID_RESULT EQUAL 0)
+    message(FATAL_ERROR "tools/recomp/build_id.py failed for ${RECOMP_GAME_DIR}")
+  endif()
+  string(REPLACE "\n" ";" POP_BUILD_ID_INPUTS "${POP_BUILD_ID_OUTPUT}")
+  list(POP_FRONT POP_BUILD_ID_INPUTS POP_GAME_BUILD_ID)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    ${POP_BUILD_ID_INPUTS} ${POP_ROOT}/tools/recomp/build_id.py)
+endif()
 set(POP_HAVE_GEN OFF)
 # POP_REAL_GEN: the translation is the game's, not the link-only stub. Tests
 # that call into generated functions by address are defined only then.
@@ -54,6 +73,11 @@ if(POP_HAVE_GEN)
     message(STATUS "Native overrides: ${RECOMP_OVERRIDE_HEADER}")
   endif()
   pop_optimize(recomp_gen 2)
+  # The tables' description (runtime/game_image.h), beside the archives so that
+  # a host can take it without its archive.
+  add_library(recomp_game_image OBJECT ${POP_ROOT}/runtime/game_image.c)
+  target_include_directories(recomp_game_image PRIVATE ${POP_ROOT} ${POP_ROOT}/runtime)
+  target_compile_options(recomp_game_image PRIVATE ${POP_WARN_HOST})
   # Auxiliary modules (game.toml [modules.aux.<key>]) are translated into
   # gen/aux-<key>/ with their own funcs.h and prefixed tables, so each is its
   # own library; their table.c registers with the runtime's module registry.
@@ -93,6 +117,7 @@ endif()
 # whether or not anything references it, because the dispatch table is
 # reached by address.
 function(pop_link_gen target)
+  target_link_libraries(${target} PRIVATE $<TARGET_OBJECTS:recomp_game_image>)
   target_link_libraries(${target} PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,recomp_gen>")
   foreach(aux_target ${POP_GEN_AUX_TARGETS})
     target_link_libraries(${target} PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,${aux_target}>")

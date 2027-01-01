@@ -22,6 +22,7 @@
 #include "settings_menu.h"
 #include "mods_internal.h"
 #include "options_menu.h"
+#include "../runtime/game_image.h"
 #include "../runtime/mods_seam.h"
 #include "../runtime/imports.h"
 #include "../runtime/win32.h"
@@ -101,8 +102,8 @@ uint32_t cpu_bound_for(uint32_t owner) {
 }
 
 Entry &entry_for(int32_t index) {
-    if (entries().size() < (size_t)recomp_func_count)
-        entries().resize(recomp_func_count);
+    if (entries().size() < (size_t)*recomp_image()->func_count)
+        entries().resize(*recomp_image()->func_count);
     return entries()[index];
 }
 
@@ -345,7 +346,7 @@ void run_one(PopHookInvocation *inv, const HookRef &h, pop_cpu_v1 *cpu) {
 
 void run_base(PopHookInvocation *inv) {
     inv->base_ran = 1;
-    recomp_base_ptrs[inv->index](inv->cpu);
+    recomp_image()->base_ptrs[inv->index](inv->cpu);
     inv->ret_done = 1; // the original performed the guest RET
 }
 
@@ -406,8 +407,8 @@ static void mods_hook_dispatch(X86 *c, uint32_t index) {
         // Deeper recursion than the foundation tracks: run the original so the
         // guest is never left mid-call, and say so once.
         LOGW("mods: hook recursion deeper than %d at %08x; running the original", MODS_MAX_DEPTH,
-             recomp_func_addrs[index]);
-        recomp_base_ptrs[index](c);
+             recomp_image()->func_addrs[index]);
+        recomp_image()->base_ptrs[index](c);
         return;
     }
 
@@ -419,7 +420,7 @@ static void mods_hook_dispatch(X86 *c, uint32_t index) {
     inv->active_desc = nullptr;
     inv->base_ran = inv->ret_done = 0;
     inv->index = index;
-    inv->addr = recomp_func_addrs[index];
+    inv->addr = recomp_image()->func_addrs[index];
     inv->cpu = c;
     inv->esp_at_entry = c->r[R_ESP];
     inv->view_depth = mods_view_depth(); // snapshots that are not ours
@@ -538,13 +539,13 @@ void publish(int32_t index) {
     if (any) {
         // Pointer first, then the flag, both with release: a call site that
         // sees the flag is guaranteed to see the pointer.
-        __atomic_store_n(&recomp_hook_ptrs[index], (RecompHookFn)mods_hook_dispatch,
+        __atomic_store_n(&recomp_image()->hook_ptrs[index], (RecompHookFn)mods_hook_dispatch,
                          __ATOMIC_RELEASE);
-        __atomic_store_n(&recomp_hooked[index], (uint8_t)1, __ATOMIC_RELEASE);
+        __atomic_store_n(&recomp_image()->hooked[index], (uint8_t)1, __ATOMIC_RELEASE);
     } else {
         // Removal clears the flag first; the pointer is left in place, which is
         // harmless because nothing reads it while the flag is clear.
-        __atomic_store_n(&recomp_hooked[index], (uint8_t)0, __ATOMIC_RELEASE);
+        __atomic_store_n(&recomp_image()->hooked[index], (uint8_t)0, __ATOMIC_RELEASE);
     }
 }
 
@@ -715,8 +716,8 @@ void apply_reset_tables() {
     mods_options_reset();
     for (size_t i = 0; i < entries().size(); ++i) {
         entries()[i] = Entry();
-        if (i < (size_t)recomp_func_count)
-            __atomic_store_n(&recomp_hooked[i], (uint8_t)0, __ATOMIC_RELEASE);
+        if (i < (size_t)*recomp_image()->func_count)
+            __atomic_store_n(&recomp_image()->hooked[i], (uint8_t)0, __ATOMIC_RELEASE);
     }
     pending().clear();
     order_of_owner().clear();
@@ -1113,7 +1114,7 @@ PopModStatus mods_call_original(const PopModApi *api, uint32_t addr, pop_cpu_v1 
     // Bypasses recomp_hook_ptrs on purpose: this is the original. Calls it
     // makes internally still go through normal generated call sites.
     inv->base_ran = 1;
-    recomp_base_ptrs[recomp_index_of(addr)](inv->cpu);
+    recomp_image()->base_ptrs[recomp_index_of(addr)](inv->cpu);
     // A hook reached inside the original may have unwound past this frame.
     // Refreshing the caller's view then would write through an invocation the
     // thread no longer has.

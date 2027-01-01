@@ -66,9 +66,7 @@ namespace {
 // ---------------------------------------------------------------------------
 // Process-wide state
 // ---------------------------------------------------------------------------
-// The developer checkout's game directory: RECOMP_DEVELOPER_EXE without its file name.
-std::string g_game_dir =
-    std::string(RECOMP_DEVELOPER_EXE).substr(0, std::string(RECOMP_DEVELOPER_EXE).rfind('/'));
+std::string g_game_dir = "."; // the directory of the loaded executable, from win32_init
 std::string g_cur_dir = RECOMP_GUEST_ROOT;
 thread_local uint32_t g_last_error = 0; // each guest thread runs on a host thread of its own
 jmp_buf g_exit_jmp;
@@ -5066,6 +5064,16 @@ void find_first_named(X86 *c, const std::string &pattern, bool wide) {
                 o.matches.push_back(kv.second);
                 o.match_paths.push_back(host_dir + "/" + kv.second);
             }
+    }
+    // NTFS answers in the order of the names, and games rely on it; APFS answers in none.
+    std::vector<std::pair<std::string, std::string>> found;
+    for (size_t i = 0; i < o.matches.size(); ++i)
+        found.emplace_back(o.matches[i], o.match_paths[i]);
+    std::stable_sort(found.begin(), found.end(),
+                     [](const auto &a, const auto &b) { return os_strcasecmp(a.first.c_str(), b.first.c_str()) < 0; });
+    for (size_t i = 0; i < found.size(); ++i) {
+        o.matches[i] = found[i].first;
+        o.match_paths[i] = found[i].second;
     }
     if (o.matches.empty()) {
         handle_erase(h);

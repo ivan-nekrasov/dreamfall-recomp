@@ -112,6 +112,13 @@ int main() {
     CHECK(host_layout().resources_dir == root + "/co/build/Y.app/Contents/Resources");
     CHECK(host_resource("mods/core") == root + "/co/build/Y.app/Contents/Resources/mods/core");
     CHECK(host_layout().profile_dir == root + "/co/build/recomp/profile");
+    // 6a. The same with a builder inside is a player's app that happens to lie in a checkout.
+    mkdir_p(root + "/co/dist/Z.app/Contents/MacOS");
+    mkdir_p(root + "/co/dist/Z.app/Contents/Resources/builder");
+    touch(root + "/co/dist/Z.app/Contents/MacOS/Z");
+    host_layout_set_exe_path_for_test((root + "/co/dist/Z.app/Contents/MacOS/Z").c_str());
+    CHECK(!host_layout().developer);
+    CHECK(host_layout().profile_dir == host_layout().data_dir);
     // 7. A game repository: game.toml above the executable, the kit elsewhere.
     mkdir_p(root + "/game/build/recomp");
     touch(root + "/game/game.toml");
@@ -122,7 +129,7 @@ int main() {
     CHECK(host_resource("symbols.json") == root + "/game/build/recomp/symbols.json");
     CHECK(host_resource("mods/core") == root + "/game/build/recomp/mods/core");
     CHECK(host_resource("classic-modes.json") ==
-          std::string(RECOMP_KIT_DIR) + "/tools/recomp/baseline/classic-modes.json");
+          root + "/game/" RECOMP_KIT_DIR_REL + "/tools/recomp/baseline/classic-modes.json");
     CHECK(host_layout().profile_dir == root + "/game/build/recomp/profile");
     // 8. A flat bundle (iOS): Info.plist beside the executable, no Contents/MacOS.
     mkdir_p(root + "/Flat.app");

@@ -12,6 +12,10 @@ struct HostLayout {
     std::string resources_dir; // "" when nothing was found
     std::string profile_dir;   // settings, saves, game-path.txt
     std::string checkout_root; // "" outside a checkout
+    // What builder/build_game.py made of the player's copy: game/ (its files)
+    // and bin/<build id>/ (its code). RECOMP_DATA_DIR, else the per-user data
+    // directory, or <checkout>/build/data in a developer run.
+    std::string data_dir;
     // A developer run's outputs: the executable's own recomp/ directory when
     // it runs from one (a second build root, such as a cross build's), else
     // <checkout>/build/recomp.
@@ -24,6 +28,14 @@ const HostLayout &host_layout();
 // "symbols.json" and "controls" (the game's on-screen controls layouts: a
 // game repository's layouts/); "" when unknown.
 std::string host_resource(const char *rel);
+// A path game.toml's directory is the base of (the RECOMP_DEVELOPER_*_REL
+// macros), in a developer run; "" elsewhere. Binaries carry only the relative
+// spelling, so nothing of the machine that built them reaches a player.
+std::string host_developer_path(const char *relative);
+// The folder of the loaded game library (runtime/game_module.cpp), which also
+// holds its symbols.json and modules/; "" when the host links the translation in.
+void host_set_translation_dir(const char *dir);
+const std::string &host_translation_dir();
 // A file the host writes during a run (the emulated registry, the run
 // record): <build_dir>/<name> in developer mode, else
 // <profile_dir>/<name>.

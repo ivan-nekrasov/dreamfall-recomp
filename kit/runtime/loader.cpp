@@ -1,19 +1,8 @@
 #include "seh.h"
 #include "loader.h"
+#include "layout.h"
+#include "game_image.h"
 
-// From the generated table (tools/recomp/translate.py); absent in hosts
-// without one.
-// Weak defaults, which the generated table replaces.
-extern "C" {
-extern const uint32_t recomp_operand_redirect_pairs[];
-extern const uint32_t recomp_operand_redirect_count;
-__attribute__((weak)) const uint32_t recomp_operand_redirect_pairs[2] = {0, 0};
-__attribute__((weak)) const uint32_t recomp_operand_redirect_count = 0;
-extern const uint32_t recomp_data_seed_pairs[];
-extern const uint32_t recomp_data_seed_count;
-__attribute__((weak)) const uint32_t recomp_data_seed_pairs[2] = {0, 0};
-__attribute__((weak)) const uint32_t recomp_data_seed_count = 0;
-}
 #include "memory.h"
 #include "imports.h"
 #include "guest.h"
@@ -27,7 +16,9 @@ __attribute__((weak)) const uint32_t recomp_data_seed_count = 0;
 #include <algorithm>
 #include "../platform/os.h"
 
-const char *const LOADER_DEFAULT_EXE = RECOMP_DEVELOPER_EXE;
+std::string loader_default_exe() {
+    return host_developer_path(RECOMP_DEVELOPER_EXE_REL);
+}
 // The digest of the image actually mapped, recorded by loader_load.
 static std::string g_exe_sha;
 
@@ -313,16 +304,20 @@ bool load_aux_module(const AuxSpec &spec) {
     m.name = spec.name;
     m.path = dirname_of(g_exe_path) + "/" + spec.name;
     // Candidates in order: beside the executable, the configured installation
-    // subfolder beside it, then the developer path. The first whose content
+    // subfolder beside it, the built game's modules/, then the developer path.
+    // The first whose content
     // hash matches wins, so an original DLL beside the game (e.g. a stock
     // msvcr71.dll) does not shadow the rebased copy game.toml names.
     std::vector<std::string> candidates{dirname_of(g_exe_path) + "/" + spec.name};
     {
-        const std::string root = std::string(RECOMP_DEVELOPER_GAME_DIR) + "/";
+        const std::string root = RECOMP_DEVELOPER_GAME_DIR_REL "/";
         const std::string configured = spec.path;
         if (configured.compare(0, root.size(), root) == 0)
             candidates.push_back(dirname_of(g_exe_path) + "/" + configured.substr(root.size()));
-        candidates.push_back(configured);
+        if (!host_translation_dir().empty())
+            candidates.push_back(host_translation_dir() + "/modules/" + spec.name);
+        if (host_layout().developer)
+            candidates.push_back(host_developer_path(spec.path));
     }
     std::vector<uint8_t> file;
     std::string mismatch;
@@ -567,7 +562,7 @@ bool loader_load(const char *exe_path) {
     g_main = LoaderModule{};
     g_iat_patched = 0;
     g_iat_data = 0;
-    g_exe_path = exe_path && *exe_path ? exe_path : LOADER_DEFAULT_EXE;
+    g_exe_path = exe_path && *exe_path ? exe_path : loader_default_exe();
 
     std::vector<uint8_t> file;
     if (!read_file(g_exe_path.c_str(), file)) {
@@ -694,20 +689,21 @@ bool loader_load(const char *exe_path) {
         g_sections.push_back(si);
     }
 
+    const RecompGameImage &translation = *recomp_image();
     // game.toml operand_redirects: each new location starts with the value of
     // the one it replaces (8 bytes, enough for a double).
-    for (uint32_t i = 0; i < recomp_operand_redirect_count; ++i) {
-        uint32_t from = recomp_operand_redirect_pairs[2 * i],
-                 to = recomp_operand_redirect_pairs[2 * i + 1];
+    for (uint32_t i = 0; i < *translation.operand_redirect_count; ++i) {
+        uint32_t from = translation.operand_redirects[2 * i],
+                 to = translation.operand_redirects[2 * i + 1];
         if ((uint64_t)from + 8 <= GUEST_SIZE && (uint64_t)to + 8 <= GUEST_SIZE)
             memcpy(g_mem + to, g_mem + from, 8);
     }
 
     // game.toml data_seeds: slots the translation's patches read.
-    for (uint32_t i = 0; i < recomp_data_seed_count; ++i) {
-        uint32_t addr = recomp_data_seed_pairs[2 * i];
+    for (uint32_t i = 0; i < *translation.data_seed_count; ++i) {
+        uint32_t addr = translation.data_seeds[2 * i];
         if ((uint64_t)addr + 4 <= GUEST_SIZE)
-            memcpy(g_mem + addr, &recomp_data_seed_pairs[2 * i + 1], 4);
+            memcpy(g_mem + addr, &translation.data_seeds[2 * i + 1], 4);
     }
 
     imports_init();
