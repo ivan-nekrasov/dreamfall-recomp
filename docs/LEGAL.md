@@ -14,9 +14,10 @@
 
 ## Toolkit
 - recomp-kit: MIT, (c) 2026 veritr1x. Keep kit/LICENSE and kit/NOTICE.
-- nfs-carbon-mac: MIT, (c) 2026 vasist15-source. Its kit changes, tools/analyze.py, tools/rebase_pe.py and
+- nfs-carbon-mac: MIT, (c) 2026 vasist15-source. Its kit changes, tools/analyze.py, kit/builder/rebase.py and
   globals.toml are used here with changes; licence in docs/LICENSE-nfs-carbon-mac.txt.
 - FFmpeg 7.1.1: LGPL 2.1 or later, linked dynamically (bundled in `Contents/Frameworks`). SDL3: zlib, linked statically.
+- The programs the app builds the game with: kit/builder/NOTICES.md.
 
 ## Third-party libraries of the game
 - Miles and Bink (RAD) and MSVCR71/MSVCP71 (Microsoft) have their own rights holders; the terms for these versions
