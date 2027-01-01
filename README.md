@@ -1,6 +1,6 @@
 # Dreamfall: The Longest Journey for Mac
 
-*Dreamfall: The Longest Journey* (Funcom, 2006), running natively on Apple silicon with Metal. No Wine, no Rosetta, no emulator: the game's own code is translated into a Mac program, on your Mac, from your own copy.
+A native macOS port of *Dreamfall: The Longest Journey* (Funcom, 2006) for Apple silicon Macs, M1 and later, with Metal graphics. No Wine, no Rosetta, no emulator: the game's own code is translated into a Mac program, on your Mac, from your own copy.
 
 | ![The Realm of the Guardian](docs/screenshots/guardians_realm.jpg) | ![Dark People's City](docs/screenshots/harbour.jpg) |
 |---|---|
