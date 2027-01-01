@@ -90,6 +90,10 @@
   audio_next, audio_apply), built only when there is more than one. For a second language copy its files in under
   that name, for example vox_en_00.pak to vox_en_04.pak.
 
+- Pace: with no frame limit (F10) and the game's vertical sync on, frames follow the display's refresh slots, and that is
+  what a new player gets. On a 120 Hz panel: 120.0 fps, none dropped. With both off, 400 of 2400 frames were shown in
+  5 s (80 fps) for twice the cycles. A fixed limit of 120 would draw frames in vain on a 60 Hz display.
+
 ## Pointer lag
 - By default the game draws its own cursor, so the pointer is as late as the picture: about three frames (the overlay
   showed 52 ms at 60 fps). Its "hardware mouse" option uses SetCursorProperties/ShowCursor, now a real system cursor that capture no
@@ -146,10 +150,22 @@
 - RECOMP_HDR_FORCE=<headroom> with RECOMP_D3D9_STATS=1 reports how much is past white in a run without a display.
 
 ## The application
-- tools/install_app.sh puts build/DreamfallRecomp.app into ~/Applications/Dreamfall.app with an icon that
-  tools/make_icon.py draws from startup.pak (it needs numpy and Pillow). Its data,
-  saves and logs (last-run.log, previous-run.log) are in ~/Library/Application Support/DreamfallRecomp; build/profile-app
-  is a link there. Run it again after building. It plays original/ in place, so this folder has to stay.
+- ./build.sh makes dist/Dreamfall.app: the engine (kit/tools/build.py), the tools it carries (kit/builder/toolchain.py)
+  and the package (kit/tools/package_mac.py). None of it needs the game. kit/tools/check_package.py proves it.
+- kit/builder/build_game.py turns the player's copy into <data>/game and <data>/bin/<build id>. The app runs it from
+  its first window (kit/host/setup/setup_mac.mm). By hand, for a run from this folder:
+  `.venv/bin/python kit/builder/build_game.py --game-dir . --data build/data --source original`
+- The data folder is ~/Library/Application Support/DreamfallRecomp, build/data for an app inside this folder, or
+  RECOMP_DATA_DIR. RECOMP_SETUP_SOURCE=<installer> starts the first window as if the file had been dropped on it.
+- The build id is a hash of the translator, the manifests, the parts of game.toml that shape the code, the runtime
+  headers the generated C includes and the compiler's flags (kit/tools/recomp/build_id.py). A library exports one
+  structure (kit/runtime/game_image.h) and takes the runtime from the app that loads it.
+- Times on an M4 Pro: unpacking 2 min, listings 2 s, translation 15 s, 196 files compiled in 55 s. zig cc takes up to
+  750 MB per file.
+- Quarantine follows every copy of a downloaded file on macOS 27 (cp -X and ditto --noqtn too) and stops a nested
+  program until it is approved by itself, so the app runs its tools from a copy it has cleared of the mark.
+- Contraction of a*b+c is off (-ffp-contract=off): x86 rounds the product first. v0.1.0 had 200 fused instructions.
+- app/game_icon.mm draws the Dock icon from startup.pak into <data>/icon.icns; the app's own icon has no game art.
 - Shaders seen once are kept in the profile (shaders/) and compiled at the start: 2.9 s of hitches in the first visit of
   a level, 0.07 s in the second. build/warm holds those of a dozen levels for a new profile; they come from the game, so
   they stay out of git.

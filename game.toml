@@ -5,6 +5,7 @@
 [game]
 id = "dreamfall"
 name = "Dreamfall: The Longest Journey"
+short_name = "Dreamfall"
 app_name = "DreamfallRecomp"
 bundle_id = "local.dreamfall-recomp"
 executable = "dreamfall.exe"
@@ -13,6 +14,7 @@ image_base = 0x00400000
 entry_point = 0x00548d0a
 guest_root = 'C:\Games\Dreamfall'
 developer_exe = "original/dreamfall.exe"
+library = "libdreamfall_game.dylib"
 windows_version = "5.1.2600"
 # Modules at 0x10000000..0x1031ffff, the extra heap above them (as in the Carbon port).
 guest_size = 0x7ffff000
@@ -193,11 +195,37 @@ filtering_default = 4  # 16x anisotropic on world textures
 filtering_key = "world_filtering"
 core_mod = "core.picture"
 
+[launcher]
+edition = "GOG 1.0 (18470)"
+project = "https://github.com/ivan-nekrasov/dreamfall-recomp"
+about = "An unofficial fan port. Not affiliated with Funcom."
+size_gb = 8
+store = "https://www.gog.com/en/game/dreamfall_the_longest_journey"
+
 [mods]
 builtin = "none"  # the kit's integrations are Populous's
 
 [setup]
 required_dirs = ["bin"]
+required_files = ["bin/res/startup.pak", "bin/res/common.pak", "bin/res/init.pak"]
 
 [bundle]
+general_midi = false  # its music is MP3
 exclude = ["*.dll", "*.asi", "*.flt", "*.command", "*.cmd", "Languages", "saves"]
+
+# What a new player starts with: full screen at the display's own resolution, the system's cursor, 4x anti-aliasing and
+# the best textures, instead of the 1024x768 of 2006.
+[first_run.prefs]
+file = "prefs.dat"
+set = { width = "{width}", height = "{height}", hardwaremouse = 1, verticalsync = 1, aaindex = 2, gfxquality2 = 3 }
+# The languages of a copy differ: GOG's has English, German and Norwegian. Asked for one it does not have, the game
+# falls back to the one its init.pak names, which in GOG's is German.
+[language]
+file = "prefs.dat"
+keys = ["textcode", "audiocode"]
+packs = "bin/res/vox_??_00.pak"  # ?? is the code
+default = { file = "bin/res/init.pak", pattern = 'language\x00 \x02\x00([a-z]{2})\x00' }
+[first_run.settings]
+"host.display/window" = 2
+"host.display/frame_limit" = 0  # with the game's vertical sync on, it follows the display, whatever its rate
+"host.display/performance_overlay" = 0

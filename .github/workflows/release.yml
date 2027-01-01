@@ -1,0 +1,85 @@
+# Every push is built and tested; a version tag also becomes a draft release with the disk image.
+# No game files are needed or present: the app makes the game on the player's Mac.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  app:
+    runs-on: macos-26 # its SDK has Liquid Glass; the app itself runs on macOS 13
+    env:
+      # Only a version tag meets the secrets: pull requests and pushes are signed ad hoc.
+      SIGNED: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.DEVELOPER_ID_P12 != '' && secrets.NOTARY_PASSWORD != '' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the version is `git describe`
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            build/toolchain
+            build/toolchain-downloads
+          key: toolchain-${{ hashFiles('kit/builder/toolchain.py') }}
+      - name: Signing identity
+        if: env.SIGNED == 'true'
+        env:
+          CERTIFICATE: ${{ secrets.DEVELOPER_ID_P12 }}
+          PASSWORD: ${{ secrets.DEVELOPER_ID_PASSWORD }}
+          APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
+          TEAM_ID: ${{ secrets.NOTARY_TEAM_ID }}
+          NOTARY_PASSWORD: ${{ secrets.NOTARY_PASSWORD }}
+        run: |
+          security create-keychain -p ci ci.keychain
+          security set-keychain-settings ci.keychain
+          security list-keychains -d user -s ci.keychain login.keychain
+          security default-keychain -s ci.keychain
+          security unlock-keychain -p ci ci.keychain
+          base64 -d <<< "$CERTIFICATE" > "$RUNNER_TEMP/id.p12"
+          security import "$RUNNER_TEMP/id.p12" -k ci.keychain -P "$PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k ci ci.keychain > /dev/null
+          xcrun notarytool store-credentials release --apple-id "$APPLE_ID" --team-id "$TEAM_ID" --password "$NOTARY_PASSWORD"
+          echo "CODESIGN_IDENTITY=Developer ID Application" >> "$GITHUB_ENV"
+          echo "NOTARY_PROFILE=release" >> "$GITHUB_ENV"
+      - name: Build
+        run: ./build.sh --image
+      - name: Test
+        run: |
+          .venv/bin/pip install --quiet pytest==8.4.2 -r kit/tools/requirements.txt
+          .venv/bin/python -m pytest -q kit/tests kit/tools/tests
+          .venv/bin/cmake --build build/cmake/macos --target game_module_tests
+          .venv/bin/ctest --test-dir build/cmake/macos -R game_module_tests --output-on-failure
+      - name: Nothing of the game, nothing of the builder's machine
+        run: .venv/bin/python kit/tools/check_package.py dist/Dreamfall.app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Dreamfall
+          path: dist/*.dmg
+          compression-level: 0
+
+  release:
+    needs: app
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Dreamfall
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum *.dmg | tee SHA256.txt
+          gh release create "$GITHUB_REF_NAME" *.dmg SHA256.txt --draft --generate-notes --verify-tag
