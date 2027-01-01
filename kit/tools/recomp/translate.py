@@ -25,6 +25,7 @@ import struct
 import sys
 import time
 from collections import defaultdict
+from functools import lru_cache
 from pathlib import Path
 from bisect import bisect_right
 
@@ -442,6 +443,7 @@ MEM_RE = re.compile(
     r"\[([^\]]*)\]$")
 
 IMM_RE = re.compile(r"^-?0x[0-9a-fA-F]+$|^-?[0-9]+$")
+IAT_SLOT_RE = re.compile(r"dword ptr \[(0x[0-9a-fA-F]+)\]$")
 #: Segment selectors as a 32-bit Windows process sees them: the flat code
 #: and data selectors, FS for the TEB.  Read-only here; the game never
 #: reloads a segment register.
@@ -541,7 +543,9 @@ def parse_mem_expr(expr):
     return base, index, scale, disp
 
 
+@lru_cache(maxsize=32768)
 def parse_operand(text):
+    """Parsed operands are shared and read-only across instructions and passes."""
     text = text.strip()
     r = parse_reg(text)
     if r is not None:
@@ -672,22 +676,20 @@ def parse_listing_text(text):
     """Parse listing text.  Callers that build a listing in memory use this
     directly so they never have to write a temporary file."""
     insns = []
-    if True:
-        for line in text.splitlines():
-            line = line.rstrip("\n")
-            if not line.strip():
-                continue
-            m = LINE_RE.match(line)
-            if not m:
-                raise TranslateError("bad listing line %r" % line)
-            addr = int(m.group(1), 16)
-            mnem = m.group(2)
-            rep = None
-            if "." in mnem:
-                mnem, rep = mnem.split(".", 1)
-            opstr = m.group(3) or ""
-            ops = [o for o in (x.strip() for x in opstr.split(",")) if o]
-            insns.append(Insn(addr, mnem, rep, ops, line))
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        m = LINE_RE.match(line)
+        if not m:
+            raise TranslateError("bad listing line %r" % line)
+        addr = int(m.group(1), 16)
+        mnem = m.group(2)
+        rep = None
+        if "." in mnem:
+            mnem, rep = mnem.split(".", 1)
+        opstr = m.group(3)
+        ops = [o for o in map(str.strip, opstr.split(",")) if o] if opstr else []
+        insns.append(Insn(addr, mnem, rep, ops, line))
     insns.sort(key=lambda i: i.addr)
     return insns
 
@@ -838,6 +840,9 @@ def flag_effect(insn):
 # ------------------------------------------------------------------- image --
 
 class Image(object):
+    _length_data = None
+    _decoded_data = None
+
     def __init__(self, path):
         import pefile
         pe = pefile.PE(path, fast_load=True)
@@ -936,7 +941,10 @@ class Image(object):
         return out
 
     def is_exec(self, va):
-        return any(lo <= va < hi for lo, hi, _ in self.exec_ranges)
+        for lo, hi, _ in self.exec_ranges:
+            if lo <= va < hi:
+                return True
+        return False
 
     def seh_landings(self, stub):
         """Classify a Delphi handler stub by structure, never by its target's name.
@@ -1236,7 +1244,7 @@ class Image(object):
             return [], set()
 
         def slot_of(op):
-            m = re.match(r"dword ptr \[(0x[0-9a-fA-F]+)\]$", op.strip())
+            m = IAT_SLOT_RE.match(op.strip())
             return int(m.group(1), 16) if m else None
 
         def initterm_thunk(t):
@@ -1326,6 +1334,11 @@ class Image(object):
         looks at every byte offset.
         """
         starts, interior = set(), set()
+        if not self.exec_ranges:
+            return starts, interior
+        code_lo = min(lo for lo, _, _ in self.exec_ranges)
+        code_hi = max(hi for _, hi, _ in self.exec_ranges)
+        unpack = struct.Struct("<I").unpack_from
         skip = list(exclude)
 
         def excluded(va):
@@ -1335,8 +1348,9 @@ class Image(object):
             blob = self.data[lo - self.base:hi - self.base]
             # len(blob) - 3 so the section's final dword is examined too.
             for off in range(len(blob) - 3):
-                quad = blob[off:off + 4]
-                va = int.from_bytes(quad, "little")
+                va, = unpack(blob, off)
+                if not code_lo <= va < code_hi:
+                    continue
                 if va in starts or va in interior:
                     continue
                 # Skip both a pointer stored inside decoded table storage and
@@ -1500,6 +1514,11 @@ class Image(object):
             limit = self.RECOVER_LIMIT
         if self.md is None or not (self.base <= start < self.end):
             return []
+        # Probe and recovery often visit the same instructions with different
+        # boundaries. Share the decode, but recheck every boundary and edge.
+        if self._decoded_data is not self.data:
+            self._decoded_data = self.data
+            self._decoded = {}
         lo, hi = bounds if bounds is not None else (self.base, self.end)
         boundaries = sorted(a for a in boundaries if lo <= a < hi and a != start)
         boundary_set = set(boundaries)
@@ -1513,40 +1532,46 @@ class Image(object):
                 claimed = va in listed and not (may_pass is not None and may_pass(va))
                 if va in seen or claimed or va in boundary_set or not (lo <= va < hi):
                     break
-                got = list(self.md.disasm(self.data[va - self.base:va - self.base + 16],
-                                          va, count=1))
-                if not got or got[0].address + got[0].size > hi:
+                decoded = self._decoded.get(va)
+                if decoded is None:
+                    off = va - self.base
+                    ci = next(self.md.disasm(self.data[off:off + 16], va, count=1), None)
+                    nxt = va + ci.size if ci else None
+                else:
+                    nxt, mnemonic, op_str, ins = decoded
+                if nxt is None or nxt > hi:
                     if bounds is not None:
                         self.md.detail = False
                         return []
                     break
-                ci = got[0]
                 index = bisect_right(boundaries, va)
-                if index < len(boundaries) and ci.address + ci.size > boundaries[index]:
+                if index < len(boundaries) and nxt > boundaries[index]:
                     break  # Do not consume another candidate's first opcode byte.
-                if ci.mnemonic in ("int3", "hlt", "(bad)"):
-                    if bounds is not None:
+                if decoded is None:
+                    mnemonic, op_str = ci.mnemonic, ci.op_str
+                    if mnemonic in ("int3", "hlt", "(bad)"):
+                        if bounds is not None:
+                            self.md.detail = False
+                            return []
+                        break
+                    try:
+                        ins = self.to_insn(ci)
+                    except TranslateError as e:
+                        self.recover_errors.append(
+                            "%08x: recovery abandoned at %08x: %s" % (start, va, e))
                         self.md.detail = False
                         return []
-                    break
-                try:
-                    seen[va] = self.to_insn(ci)
-                except TranslateError as e:
-                    self.recover_errors.append(
-                        "%08x: recovery abandoned at %08x: %s" % (start, ci.address, e))
-                    self.md.detail = False
-                    return []
-                nxt = ci.address + ci.size
-                if ci.op_str.startswith("0x") and (
-                        ci.mnemonic == "jmp" or ci.mnemonic.startswith("j")):
-                    t = int(ci.op_str, 16)
+                    self._decoded[va] = nxt, mnemonic, op_str, ins
+                seen[va] = ins
+                if op_str.startswith("0x") and mnemonic.startswith("j"):
+                    t = int(op_str, 16)
                     if (abs(t - start) <= self.RECOVER_WINDOW and t not in listed
                             and lo <= t < hi and self.is_exec(t)):
                         pending.append(t)
-                if ci.mnemonic in ("ret", "retn", "jmp"):
+                if mnemonic in ("ret", "retn", "jmp"):
                     break
-                if (ci.mnemonic == "call" and ci.op_str.startswith("0x")
-                        and int(ci.op_str, 16) in self.noreturn_callees):
+                if (mnemonic == "call" and op_str.startswith("0x")
+                        and int(op_str, 16) in self.noreturn_callees):
                     break
                 va = nxt
             else:
@@ -1569,13 +1594,28 @@ class Image(object):
         if self.md is None or not (self.base <= va and va + 16 <= self.end):
             return None
         o = va - self.base
-        got = list(self.md.disasm(self.data[o:o + 16], va, count=2))
-        if not got:
-            return None
-        if (got[0].mnemonic in ("wait", "fwait") and mnem != "WAIT"
-                and mnem.startswith("F")):
-            return got[1].address + got[1].size if len(got) > 1 else None
-        return got[0].address + got[0].size
+        if self._length_data is not self.data:
+            self._length_data = self.data
+            self._lengths = bytearray(len(self.data))
+        if self._lengths[o]:
+            return va + self._lengths[o]
+
+        # Listings mostly walk consecutive instructions. Decode ahead in
+        # one batch, caching only starts with the full 16-byte window.
+        # A gap or an overlapping entry just starts another batch.
+        code = self.data[o:o + 256]
+        for addr, size, mnemonic, _ in self.md.disasm_lite(code, va):
+            if addr + 16 > va + len(code):
+                break
+            if mnemonic not in ("wait", "fwait"):
+                self._lengths[addr - self.base] = size
+            elif addr == va:  # WAIT's end depends on the listing mnemonic
+                if not mnem.startswith("F"):
+                    return va + size
+                following = next(self.md.disasm_lite(code[size:16], va + size, count=1), None)
+                return va + size + following[1] if following else None
+        size = self._lengths[o]
+        return va + size if size else None
 
     def instruction_at(self, va):
         """Decode one structural instruction without walking its successors."""
@@ -1600,6 +1640,14 @@ class Function(object):
         self.size = size
         self.insns = patch_instructions(insns)
         self.addrs = {i.addr for i in insns}
+        self.index = {ins.addr: k for k, ins in enumerate(insns)}
+        # A grown or trimmed body replaces these fields with a fresh
+        # Function's. Only cache facts about this particular listing here.
+        self._push_targets = None
+        self._frame_image = None
+        self.seh_sites = None
+        self.seh_restores = None
+        self.eh_sites = None
         self.end = max(addr + size, insns[-1].addr + 1) if insns else addr
         # filled in by measure(): contiguous[i] is True when insn i+1 in the
         # listing really is insn i's fall-through successor.
@@ -1609,12 +1657,26 @@ class Function(object):
     def measure(self, image):
         """Find listing gaps: places where the next listed instruction is not
         where the current one actually ends."""
+        self.discovery_sites = []
         for i, ins in enumerate(self.insns):
             e = image.insn_end(ins.addr, ins.mnem)
             self.fallthrough[i] = e
             nxt = self.insns[i + 1].addr if i + 1 < len(self.insns) else self.end
             if e is not None and e != nxt:
                 self.contiguous[i] = False
+            # Only these instructions can name another entry during branch
+            # discovery. Keep their listing order across fixpoint rounds.
+            if (not self.contiguous[i] or ins.mnem in ("CALL", "JMP") or ins.mnem in JCC
+                    or (ins.mnem in ("MOV", "PUSH") and i + 1 < len(self.insns)
+                        and self.insns[i + 1].mnem == "RET")):
+                self.discovery_sites.append((i, ins))
+
+    def frame_sites(self, image):
+        if self.seh_sites is None or self._frame_image is not image:
+            self.seh_sites = seh_frame_sites(self, image)
+            self._frame_image = image
+            self.eh_sites = None
+        return self.seh_sites
 
 
 TERMINATORS = frozenset(("RET", "JMP"))
@@ -1785,7 +1847,7 @@ def noreturn_callees_from(parsed, iat_names, image=None):
         for i in fn.insns:
             if i.mnem != "CALL" or not i.ops:
                 continue
-            m = re.match(r"dword ptr \[(0x[0-9a-fA-F]+)\]$", i.ops[0].strip())
+            m = IAT_SLOT_RE.match(i.ops[0].strip())
             if m and iat_names.get(int(m.group(1), 16)) in NORETURN_IMPORTS:
                 return True
         return False
@@ -1919,7 +1981,7 @@ class Translator(object):
         """The import a `CALL dword ptr [slot]` goes through, else None."""
         if not ins.ops:
             return None
-        m = re.match(r"dword ptr \[(0x[0-9a-fA-F]+)\]$", ins.ops[0].strip())
+        m = IAT_SLOT_RE.match(ins.ops[0].strip())
         if not m:
             return None
         return getattr(self.image, "iat_names", {}).get(int(m.group(1), 16))
@@ -1950,6 +2012,8 @@ class Translator(object):
     @staticmethod
     def pushed_continuations(fn):
         """Instruction boundaries in this body that PUSH names as continuations."""
+        if fn._push_targets is not None:
+            return fn._push_targets
         targets = set()
         for ins in fn.insns:
             if ins.mnem != "PUSH" or not ins.ops:
@@ -1962,6 +2026,7 @@ class Translator(object):
                 target = op.imm & 0xffffffff
                 if target in fn.addrs:
                     targets.add(target)
+        fn._push_targets = targets
         return targets
 
     def live_continuations(self, fn):
@@ -2713,13 +2778,16 @@ class Translator(object):
         the PE, because the Ghidra export drops instructions.  The second pass
         is strict and a target that is still not an instruction boundary is an
         error."""
-        fn.index = {ins.addr: k for k, ins in enumerate(fn.insns)}
         fn.pushed_continuations = self.live_continuations(fn)
-        fn.seh_sites = seh_frame_sites(fn, self.image)
-        fn.seh_restores = seh_restore_sites(fn)
+        fn.frame_sites(self.image)
+        if fn.seh_restores is None:
+            fn.seh_restores = seh_restore_sites(fn)
         if ms_eh_prolog(fn):
             self.eh_prologs.add(fn.addr)
-        fn.eh_sites = set() if fn.addr in self.eh_prologs else ms_frame_sites(fn)
+        if fn.addr in self.eh_prologs:
+            fn.eh_sites = set()
+        elif fn.eh_sites is None:
+            fn.eh_sites = ms_frame_sites(fn)
         self.strict = strict
         for i, ins in enumerate(fn.insns):
             if ins.mnem == "JMP" and ins.ops and not ins.ops[0].startswith("0x"):
@@ -2746,7 +2814,6 @@ class Translator(object):
         # recursive descent makes them grow - so an entry registered against
         # an earlier, shorter version has to be dropped rather than emitted as
         # a goto to a label that was never placed.
-        fn.index = {ins.addr: k for k, ins in enumerate(fn.insns)}
         fn.pushed_continuations = self.live_continuations(fn)
         dropped = [e for e in entries if e not in fn.index]
         if dropped:
@@ -2953,8 +3020,7 @@ class Translator(object):
             self.unmodelled.append((ins.addr, "%s: %s" % (ins.raw.split("  ", 1)[1], e)))
             body = ["recomp_unmodelled(c, 0x%08xu);" % ins.addr]
         self.stats[m] += 1
-        declares = any(body[0].startswith(t) for t in
-                       ("uint8_t ", "uint16_t ", "uint32_t ", "uint64_t ", "double "))
+        declares = body[0].startswith(("uint8_t ", "uint16_t ", "uint32_t ", "uint64_t ", "double "))
         if len(body) == 1 and not declares:
             return ["%s  /* %08x %s */" % (body[0], ins.addr, ins.raw.split("  ", 1)[1])]
         return (["{   /* %08x %s */" % (ins.addr, ins.raw.split("  ", 1)[1])]
@@ -4187,21 +4253,29 @@ def retarget_withdrawn(body, pruned):
     return out
 
 
-def load_functions(only=None):
+def load_listing_index(only=None):
+    """Keep all span boundaries and nonempty starts even for a partial build."""
     funcs = []
+    listed_starts = []
+    all_addrs = set()
     with open(FUNCS_TSV) as fh:
         rows = [l.rstrip("\n").split("\t") for l in fh][1:]
     for row in rows:
         addr = int(row[0], 16)
         name, nbytes = row[1], int(row[2])
-        if only and "%08x" % addr not in only:
-            continue
+        listed_starts.append(addr)
         path = os.path.join(LISTINGS, "%08x.asm" % addr)
         if not os.path.exists(path) or os.path.getsize(path) == 0:
             continue
-        funcs.append((addr, name, nbytes, path))
+        all_addrs.add(addr)
+        if not only or "%08x" % addr in only:
+            funcs.append((addr, name, nbytes, path))
     funcs.sort()
-    return funcs
+    return funcs, all_addrs, listed_starts
+
+
+def load_functions(only=None):
+    return load_listing_index(only)[0]
 
 
 
@@ -4312,16 +4386,7 @@ def main():
               % ", ".join("%08x" % a for a in sorted(forget)), file=sys.stderr)
 
     t0 = time.time()
-    entries = load_functions(set(args.only) if args.only else None)
-    all_addrs = set()
-    listed_starts = []
-    with open(FUNCS_TSV) as fh:
-        for l in list(fh)[1:]:
-            a = int(l.split("\t")[0], 16)
-            listed_starts.append(a)
-            p = os.path.join(LISTINGS, "%08x.asm" % a)
-            if os.path.exists(p) and os.path.getsize(p) > 0:
-                all_addrs.add(a)
+    entries, all_addrs, listed_starts = load_listing_index(set(args.only) if args.only else None)
 
     if AUX_MODULE is not None and args.as_module:
         # A module of the image's own code covers the image's addresses; the
@@ -4524,6 +4589,8 @@ def main():
         later callback pass. Apply the same boundary/terminator rule to that
         fragment while preserving the original listing and unrelated landings.
         """
+        if not span_guess_instructions:
+            return False
         keys = set()
         for addr in range(max(image.base, target - 14), target + 1):
             if addr in span_guess_instructions and addr <= target < (image.insn_end(addr, "") or addr + 1):
@@ -4590,15 +4657,17 @@ def main():
         """
         # The common path has no overlap. x86 instructions are at most 15
         # bytes, so checking preceding boundaries also finds misaligned hits.
-        covered = {owner[a] for a in range(max(image.base, target - 14), target + 1)
-                   if a in owner and a <= target < (image.insn_end(a, "") or a + 1)}
-        if not any(fn.addr < target < max(fn.end, fn.fallthrough[-1] or fn.end)
-                   and fn.addr not in protected_entries for fn in covered):
-            return False
+        covered = set()
+        for a in range(max(image.base, target - 14), target + 1):
+            fn = owner.get(a)
+            if fn is None or fn.addr >= target or fn.addr in protected_entries:
+                continue
+            if target < (image.insn_end(a, "") or a + 1):
+                covered.add(fn)
         changed = False
         for fn in covered:
             end = max(fn.end, fn.fallthrough[-1] or fn.end)
-            if not (fn.addr < target < end) or fn.addr in protected_entries:
+            if target >= end:
                 continue
             if provenance.get(fn.addr) in STRUCTURAL_PROVENANCE:
                 continue
@@ -4919,7 +4988,7 @@ def main():
         """
         changed = False
         span_end = span_ends.get(fn.addr)
-        stubs = set(seh_frame_sites(fn, image).values())
+        stubs = set(fn.frame_sites(image).values())
 
         def adopt(target, in_span=False, guessed=False):
             if guessed and target in withdrawn_span_guesses:
@@ -5031,7 +5100,7 @@ def main():
                                 all_addrs.add(landing)
                                 changed = True
 
-        for stub in seh_frame_sites(fn, image).values():
+        for stub in fn.frame_sites(image).values():
             got = image.seh_landings_opt(stub)
             if got is None:
                 continue
@@ -5057,7 +5126,7 @@ def main():
                 if ins.mnem != "PUSH" or not ins.ops:
                     continue
                 nxt = fn.fallthrough[i]
-                following = next((x for x in fn.insns if x.addr == nxt), None)
+                following = fn.insns[fn.index[nxt]] if nxt in fn.index else None
                 if nxt != cleanup and not (following is not None and following.mnem == "JMP"
                                            and Translator.branch_target(following) == cleanup):
                     continue
@@ -5115,7 +5184,6 @@ def main():
                 tr.prepare(fn, strict=False)
             except TranslateError:
                 pass                      # reported by the strict pass below
-        listed = set(owner)
         changed = False
         for fn in list(parsed):
             if fn not in retired_finally_bodies:
@@ -5128,7 +5196,7 @@ def main():
         for fn in list(parsed):
             if fn in retired_finally_bodies:
                 continue
-            for stub in seh_frame_sites(fn, image).values():
+            for stub in fn.frame_sites(image).values():
                 if stub in seh_stubs:
                     continue
                 seh_stubs.add(stub)
@@ -5147,7 +5215,7 @@ def main():
         for fn in list(parsed):
             if fn in retired_finally_bodies:
                 continue
-            for i, ins in enumerate(fn.insns):
+            for i, ins in fn.discovery_sites:
                 # MOV EAX,imm32 / RET ends a C++ catch block: the C runtime continues the function there.
                 if (ins.mnem == "MOV" and i + 1 < len(fn.insns) and fn.contiguous[i]
                         and fn.insns[i + 1].mnem == "RET" and ins.ops[0] == "EAX"
@@ -5157,7 +5225,8 @@ def main():
                         changed |= resolve(after, listed, fn, continuation=True)
                 # PUSH imm32 / RET names a continuation just as a direct JMP
                 # does; do not depend on heuristic pointer discovery for it.
-                changed |= resolve(tr.push_ret_target(fn, i), listed, fn)
+                if ins.mnem == "PUSH":
+                    changed |= resolve(tr.push_ret_target(fn, i), listed, fn)
                 # Direct CALL targets are followed too.  Every one in the
                 # Ghidra corpus was already a listed function, but code found
                 # by the data-pointer scan calls functions Ghidra never listed
@@ -5167,9 +5236,7 @@ def main():
                                        continuation=ins.mnem != "CALL")
                 if fn in retired_finally_bodies or i >= len(fn.insns) or fn.insns[i] is not ins:
                     break  # a stronger target replaced this speculative suffix
-                if ins.mnem in TERMINATORS or tr.never_returns(ins):
-                    continue
-                if not fn.contiguous[i]:
+                if not fn.contiguous[i] and ins.mnem not in TERMINATORS and not tr.never_returns(ins):
                     changed |= resolve(fn.fallthrough[i], listed, fn)
             if fn.insns[-1].mnem not in TERMINATORS and not tr.never_returns(fn.insns[-1]):
                 changed |= resolve(fn.fallthrough[-1] or fn.end, listed, fn)
@@ -5506,7 +5573,6 @@ def main():
         through them. Siege of Avalon's literal is not reached - it sits behind
         a call to _Halt0 - and a listing that runs straight into text-like
         bytes is."""
-        home.index = {ins.addr: k for k, ins in enumerate(home.insns)}
         home.pushed_continuations = tr.live_continuations(home)
         others = {a for a, f in extra.items() if f is home and a != t}
         return home.index.get(t) in tr.reached(home, {home.addr} | others)
@@ -5575,6 +5641,8 @@ def main():
         runtime one if the entry has gone."""
         out = []
         for line in body:
+            if "FN(" not in line and "recomp_" not in line:
+                continue
             for kind in ("recomp_call", "recomp_jump"):
                 at = line.find(kind + "(c, 0x")
                 if at < 0:
@@ -5652,7 +5720,7 @@ def main():
                     if op.kind == "imm" and home.addr <= op.imm < span_ends[home.addr]:
                         if op.imm not in withdrawn_span_guesses:
                             targets.add(op.imm)
-        for stub in seh_frame_sites(fn, image).values():
+        for stub in fn.frame_sites(image).values():
             targets.add(stub)
             got = image.seh_landings_opt(stub)
             if got is None:
@@ -6051,9 +6119,6 @@ def main():
         fh.write("/* generated by tools/recomp/translate.py -- do not edit */\n")
         fh.write('#include <stdio.h>\n#include <stdlib.h>\n#include "funcs.h"\n#include "thunks.h"\n'
                  '#include "discovery.h"\n#include "interp.h"\n\n')
-        if AUX_MODULE is None:
-            fh.write("/* Baseline and differential hosts retain exact guest timing. */\n"
-                     "__attribute__((weak)) uint32_t recomp_visual_animation_tick(uint32_t tick) { return tick; }\n\n")
         fh.write("const uint32_t %sfunc_addrs[] = {\n" % P)
         for a in entry_names:
             fh.write("    0x%08xu,\n" % a)
